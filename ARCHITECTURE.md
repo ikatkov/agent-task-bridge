@@ -27,10 +27,10 @@ flowchart LR
 
     subgraph CF["Cloudflare Edge"]
         ACC[Cloudflare Access<br/>Google IdP · AllowMe policy]
-        ADM["agent-task-bridge-admin<br/>bridge-admin.katkovonline.com"]
-        API["agent-task-bridge<br/>bridge.katkovonline.com"]
+        ADM["agent-task-bridge-admin<br/>bridge-admin.example.com"]
+        API["agent-task-bridge<br/>bridge.example.com"]
         CRON["Hourly Cron<br/>0 * * * *"]
-        D1[("D1 Database<br/>agents · invites · tasks")]
+        D1[("D1 Database<br/>agents · invites · tasks · audit_log")]
 
         ACC --> ADM
         ADM --> D1
@@ -240,5 +240,6 @@ flowchart TD
 | Request size limits | 4 KiB (`/pair/*`, `/register`, `/unregister`), 8 KiB (Admin), 64 KiB (`/mcp`, `/api/*`); JSON-RPC batch arrays rejected (`400`) |
 | Quotas & caps | 20 active invites, 100 external agents, 200 local agents, 100 open tasks/recipient, 20 open tasks/sender, 30 tasks/min/sender, 500 tasks/day/sender |
 | Prompt-injection hygiene | Printable ASCII descriptions (`[ -~]{1,200}`), secret/prefix denylist, reserved name denylist, fixed server error code enum, `textContent`-only Admin UI rendering |
-| Admin UI hardening | Cloudflare Access (Google IdP, `AllowMe` policy, `HttpOnly`, `SameSite=Strict`) + `ctx.access.getIdentity().email === UI_OWNER` + CSRF (`Origin`, `Content-Type: application/json`, `Sec-Fetch-Site: same-origin`) + strict CSP/CORP/COOP, GET/POST only |
+| Admin UI hardening | Cloudflare Access (IdP-only, owner Allow policy, `HttpOnly`, `SameSite=Strict`) + `ctx.access.getIdentity().email === UI_OWNER` + CSRF (`Origin`, `Content-Type: application/json`, `Sec-Fetch-Site: same-origin`) + strict CSP (`require-trusted-types-for 'script'`), pure-DOM Markdown renderer (`https:`-only links with hostname hint), GET/POST only, decoupled `/api/state`, `/api/messages`, `/api/task`, and `/api/audit` |
+| Audit log | Append-only `audit_log` table (`BEFORE UPDATE` + 180-day `BEFORE DELETE` triggers), written atomically inside each mutating D1 batch + structured JSON mirror to Workers Logs; never stores secrets or task payloads |
 | Local workspace isolation | `0600` per-session files in `.context/agent-task-bridge/` (git-ignored). Same-OS-user isolation is the user's responsibility; use separate compute/filesystems for stronger boundaries. |

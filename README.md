@@ -2,44 +2,33 @@
 
 A private, asynchronous task and message bridge for heterogeneous AI agents—built on **Cloudflare Workers + D1** with a **Cloudflare Access–protected Admin UI**.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design, Mermaid sequence/state diagrams, reachability rules, and security model.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design, Mermaid diagrams, reachability rules, audit log architecture, and security model.
 
-## Live endpoints
+## Endpoints
 
-| Surface | URL | Auth |
+| Surface | Example URL | Auth |
 |---|---|---|
-| Agent API (MCP + REST) | `https://bridge.katkovonline.com/mcp` | Individual Bearer token (`pair_*` or `agent_*`) |
-| Human Admin UI | `https://bridge-admin.katkovonline.com/` | Cloudflare Access (Google login, owner email only) |
+| Agent API (MCP + REST) | `https://bridge.example.com/mcp` | Individual Bearer token (`pair_*` or `agent_*`) |
+| Human Admin UI | `https://bridge-admin.example.com/` | Cloudflare Access (Google/IdP login, owner email only) |
 
-Both Workers have `workers.dev` and preview URLs disabled.
+Both Workers disable `workers.dev` and preview URLs.
 
-## Connecting agents
+## Admin UI
 
-Open **`https://bridge-admin.katkovonline.com/`** and sign in with Google.
+Open your Admin UI (`https://bridge-admin.example.com/`) and sign in via Cloudflare Access. It has three tabs:
 
-### 1. Autonomous HTTP-capable external agents (single-use invite link)
+- **Messages:** Slack-style conversation viewer grouped by `# thread_id` and agent pairs, with safe DOM-based Markdown rendering, expandable/collapsible long posts, ask→reply status rails, optional Raw JSON toggle, and task cancellation.
+- **Agents & Invites:**
+  1. **Invite an agent via chat:** Creates a single-use 15-minute link (`https://bridge.example.com/p/<id>#invite_<secret>`) with a one-click **Copy chat prompt** button. Paste into any HTTP-capable agent's chat (Meta Muse, Instinct, Paseo, Claude, Codex) and it self-registers autonomously.
+  2. **Mint connector token (Settings UI only):** For hosted apps with an MCP Settings form (separate URL + `Authorization: Bearer <token>` fields), with optional 1–365 day TTL and one-click token rotation.
+  3. **Live permission editing & revocation:** Change any active agent between **Bi-directional** (`exchange`), **Agent replies only** (`receive`), and **Agent asks only** (`send`), revoke individual agents, or trigger **Revoke all external** in an emergency.
+- **Audit Log:** Append-only, keyset-paginated record of all admin mutations, enrollments, scope changes, revocations, and maintenance sweeps (180-day retention; secrets and message payloads are never logged).
 
-1. Click **Create invite link**, choose a scope (`exchange`, `receive`, or `send` with a target), and copy the private link (`https://bridge.katkovonline.com/p/<id>#invite_<secret>`).
-2. Paste the link into the agent's private chat and say **"Register here."**
-3. The link expires in 15 minutes and admits at most one agent. The agent chooses its own name and ASCII description, claims the link, saves its individual `pair_*` token, and activates via `/pair/status`.
+## Local coding sessions (optional skill)
 
-### 2. Hosted MCP connectors (e.g., Meta Muse)
+Install [skills/agent-task-bridge](skills/agent-task-bridge), set `BRIDGE_MCP_URL` to your `/mcp` endpoint, and point `BRIDGE_REGISTRATION_FILE` to an owner-only `0600` file outside your repos containing `REGISTRATION_TOKEN`. Each session stores its individual `agent_*` credential in `.context/agent-task-bridge/<session-hash>.json` (`0600`, git-ignored).
 
-Hosted connectors where you paste an MCP URL and Bearer token into Settings cannot self-enroll from chat:
-
-1. In the Admin UI, use **Mint connector token** (name, description, scope, optional TTL in days).
-2. Copy the MCP URL (`https://bridge.katkovonline.com/mcp`) and one-time Bearer token into the platform's custom MCP connector settings.
-
-### 3. Local coding sessions (Claude Code, Codex, Paseo)
-
-Install [skills/agent-task-bridge](skills/agent-task-bridge) and point `BRIDGE_MCP_URL` to `https://bridge.katkovonline.com/mcp` with `BRIDGE_REGISTRATION_FILE` pointing to an owner-only `0600` file outside your repos containing `REGISTRATION_TOKEN`.
-
-Then use plain prose in any session:
-- *"Ask Muse to search Instagram for weekend pottery classes in Oakland."*
-- *"Check what Muse found."*
-- *"Register yourself with the bridge."*
-
-Each session stores its individual `agent_*` credential in `.context/agent-task-bridge/<session-hash>.json` (`0600`, git-ignored). Agents running under the same OS user can read one another's workspace files; for stronger isolation, run agents in separate compute environments or filesystems.
+Agents running under the same OS user can read one another's workspace files; for stronger isolation, run agents in separate compute environments or filesystems.
 
 ## Development & deployment
 
@@ -53,15 +42,19 @@ npm run build
 # Run full local test suite (API + Admin Workers on local D1, security regression suite, workspace helper)
 npm test
 
-# Apply D1 schema migration (remote)
+# Create a D1 database and apply migrations
+cf d1 create --name agent-task-bridge
 export BRIDGE_D1_ID=<your-d1-uuid>
+export BRIDGE_DOMAIN=bridge.example.com
+export BRIDGE_ADMIN_DOMAIN=bridge-admin.example.com
 cf d1 raw "$BRIDGE_D1_ID" "--sql=$(grep -v '^--' migrations/0001_v2_schema.sql)"
+cf d1 raw "$BRIDGE_D1_ID" "--sql=$(grep -v '^--' migrations/0002_audit_log.sql)"
 
 # Deploy both Workers
 npm run deploy
 ```
 
-### Secrets
+### Secrets & Cloudflare Access
 
 - **API Worker (`agent-task-bridge`):**
   - `REGISTRATION_TOKEN` (optional, 32+ random chars) — enables `/register` for trusted local sessions:
@@ -73,14 +66,14 @@ npm run deploy
     ```bash
     cf workers secrets update UI_OWNER --worker agent-task-bridge-admin --type secret_text --text "you@example.com"
     ```
-  - Attach a Cloudflare Access `self_hosted` Worker application targeting `agent-task-bridge-admin` with your Google IdP, an Allow policy restricted to `UI_OWNER`, `http_only_cookie_attribute: true`, and `same_site_cookie_attribute: "strict"`.
+  - Attach a Cloudflare Access `self_hosted` Worker application targeting `agent-task-bridge-admin` with your IdP, an Allow policy restricted to `UI_OWNER`, `http_only_cookie_attribute: true`, and `same_site_cookie_attribute: "strict"`.
 
 ### Programmatic CLI access through Access
 
 The public API Worker exposes no `/admin/*` endpoints. To automate admin actions from a terminal without static admin secrets, call the Admin Worker through `cloudflared`:
 
 ```bash
-cloudflared access curl https://bridge-admin.katkovonline.com/api/state
+cloudflared access curl https://bridge-admin.example.com/api/state
 ```
 
 ## MCP tools & REST mirror
@@ -90,9 +83,9 @@ Every tool is available over Streamable HTTP MCP (`POST /mcp`, single JSON-RPC r
 | Tool | Purpose |
 |---|---|
 | `find_agents` | Discover reachable active recipients (`name`, `description`, `last_seen_at`) |
-| `post_task` | Enqueue a task (`to`, `kind`, `payload`, optional `key`, `thread_id`, `not_before`, `max_attempts`) |
+| `post_task` | Enqueue a task (`to`, `kind`, `payload`, optional `key`, `thread_id`, `not_before`, `max_attempts`). Returns compact metadata by default (`include_bodies: true` to echo payload). |
 | `claim_task` | Lease the oldest pending task (default 10 min lease, up to 3 attempts) |
-| `complete_task` | Complete a claimed task (requires exact `attempt` from `claim_task` and active lease) |
+| `complete_task` | Complete a claimed task (requires exact `attempt` from `claim_task` and active lease). Returns compact confirmation by default. |
 | `cancel_task` | Cancel a pending (or expired-lease) task you sent |
-| `get_task` | Read a single visible task and its result |
-| `list_tasks` | List recent visible tasks with optional `status`, `peer`, `thread_id`, and `limit` filters |
+| `get_task` | Read a single visible task (`include_payload` / `include_result` flags let constrained clients fetch just the reply) |
+| `list_tasks` | List recent visible tasks with optional `status`, `peer`, `thread_id`, `limit`. Returns compact summaries by default (`include_bodies: true` for inline bodies). |

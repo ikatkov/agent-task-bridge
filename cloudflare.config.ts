@@ -3,6 +3,8 @@ import { bindings, defineConfig, triggers } from "cf/config";
 
 export default defineConfig(({ mode }) => {
   const db = bindings.d1({ name: "agent-task-bridge", id: env.BRIDGE_D1_ID });
+  const apiDomain = (env.BRIDGE_DOMAIN || "bridge.example.com").trim();
+  const adminDomain = (env.BRIDGE_ADMIN_DOMAIN || "bridge-admin.example.com").trim();
 
   if (mode === "admin") {
     return {
@@ -10,7 +12,7 @@ export default defineConfig(({ mode }) => {
         name: "agent-task-bridge-admin",
         compatibilityDate: "2026-11-01",
         entrypoint: "admin/worker.js",
-        domains: ["bridge-admin.katkovonline.com"],
+        domains: [adminDomain],
         workersDev: false,
         previewUrls: false,
         observability: {
@@ -28,7 +30,7 @@ export default defineConfig(({ mode }) => {
             }
           : {}),
         env: {
-          BRIDGE_PUBLIC_BASE: bindings.text("https://bridge.katkovonline.com"),
+          BRIDGE_PUBLIC_BASE: bindings.text(`https://${apiDomain}`),
           DB: db,
         },
       },
@@ -40,7 +42,7 @@ export default defineConfig(({ mode }) => {
       name: "agent-task-bridge",
       compatibilityDate: "2026-11-01",
       entrypoint: "src/api-worker.js",
-      domains: ["bridge.katkovonline.com"],
+      domains: [apiDomain],
       workersDev: false,
       previewUrls: false,
       observability: {
