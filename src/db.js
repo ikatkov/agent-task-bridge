@@ -521,7 +521,7 @@ export async function listAdminState(db) {
       )
       .bind(now),
     db
-      .prepare("SELECT * FROM tasks ORDER BY created_at DESC LIMIT 50")
+      .prepare("SELECT * FROM tasks ORDER BY created_at DESC LIMIT 100")
       .bind(),
   ]);
 
@@ -545,6 +545,81 @@ export async function adminCancelTask(db, taskId) {
     .bind(nowF, taskId)
     .first();
   return formatTask(updated);
+}
+
+// Atomically update an active agent's scope and target_agent_id, cleaning up
+// any queued tasks or invites that are no longer valid under the new scope.
+// All cleanup statements re-check the updated scope in SQL so a 0-row update
+// (e.g. invalid/revoked target or self-target) leaves queues untouched.
+export async function updateAgentScope(db, agentId, { scope, targetAgentId = null }) {
+  const now = nowSec();
+  const nowF = nowFloat();
+
+  const [updRes] = await db.batch([
+    db
+      .prepare(
+        `UPDATE agents
+         SET scope = ?1, target_agent_id = ?2
+         WHERE id = ?3
+           AND state = 'active'
+           AND (expires_at IS NULL OR expires_at > ?4)
+           AND (
+             ?1 != 'send'
+             OR (
+               ?2 IS NOT NULL
+               AND ?2 != ?3
+               AND EXISTS (
+                 SELECT 1 FROM agents t
+                 WHERE t.id = ?2
+                   AND t.state = 'active'
+                   AND (t.expires_at IS NULL OR t.expires_at > ?4)
+                   AND t.scope != 'send'
+               )
+             )
+           )
+         RETURNING id, name, description, scope, target_agent_id, enrollment, state, expires_at`
+      )
+      .bind(scope, targetAgentId, agentId, now),
+    // If agent is now 'send' (asks only), it can no longer receive tasks: fail open inbound tasks,
+    // remove unclaimed invites & pending agents targeting it, and cancel outbound pending tasks to other targets.
+    db
+      .prepare(
+        `UPDATE tasks
+         SET status = 'failed', result = '{"error":"recipient_scope_changed"}', lease_until = NULL, updated_at = ?1
+         WHERE recipient_id = ?2 AND status IN ('pending', 'claimed')
+           AND EXISTS (SELECT 1 FROM agents WHERE id = ?2 AND scope = 'send')`
+      )
+      .bind(nowF, agentId),
+    db
+      .prepare(
+        `DELETE FROM invites
+         WHERE target_agent_id = ?1
+           AND EXISTS (SELECT 1 FROM agents WHERE id = ?1 AND scope = 'send')`
+      )
+      .bind(agentId),
+    db
+      .prepare(
+        `DELETE FROM agents
+         WHERE state = 'pending' AND target_agent_id = ?1
+           AND EXISTS (SELECT 1 FROM agents WHERE id = ?1 AND scope = 'send')`
+      )
+      .bind(agentId),
+    db
+      .prepare(
+        `UPDATE tasks
+         SET status = 'cancelled', lease_until = NULL, updated_at = ?1
+         WHERE sender_id = ?2
+           AND (status = 'pending' OR (status = 'claimed' AND lease_until <= ?1))
+           AND EXISTS (
+             SELECT 1 FROM agents a
+             WHERE a.id = ?2
+               AND (a.scope = 'receive' OR (a.scope = 'send' AND tasks.recipient_id != a.target_agent_id))
+           )`
+      )
+      .bind(nowF, agentId),
+  ]);
+
+  return updRes.results?.[0] || null;
 }
 
 export async function findReachableAgents(db, caller, queryTerm = "") {

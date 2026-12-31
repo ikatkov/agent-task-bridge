@@ -453,6 +453,25 @@ def test_core_lifecycle_and_security():
             st, _, adm_canc = h.admin_post("/api/cancel-task", {"id": adm_t})
             assert st == 200 and adm_canc["task"]["status"] == "cancelled", (st, adm_canc)
 
+            # Admin can change an active agent's scope after registration (POST /api/update-scope):
+            # 1) Reject self-target (400) and revoked target (409) without disturbing queues.
+            assert h.admin_post("/api/update-scope", {"id": instinct_id, "scope": "send", "target_agent_id": instinct_id})[0] == 400
+            assert h.admin_post("/api/update-scope", {"id": instinct_id, "scope": "send", "target_agent_id": muse_id})[0] == 409
+            # 2) Change instinct from exchange -> receive ("Agent replies only"): cancels outbound pending, blocks post_task, still receives.
+            out_task = h.mcp_call(instinct_token, "post_task", to="worker_recv", kind="before_downgrade")[0]["task"]["id"]
+            st, _, upd = h.admin_post("/api/update-scope", {"id": instinct_id, "scope": "receive", "target_agent_id": None})
+            assert st == 200 and upd["agent"]["scope"] == "receive", (st, upd)
+            assert h.mcp_call(recv_token, "get_task", id=out_task)[0]["task"]["status"] == "cancelled"
+            assert h.mcp_call(instinct_token, "post_task", to="worker_recv", kind="blocked")[1] is True
+            in_task = h.mcp_call(local_token, "post_task", to=instinct_name, kind="still_receives")[0]["task"]["id"]
+            # 3) Change instinct from receive -> send ("Agent asks only" -> worker_recv): fails open inbound task, blocks claim_task, allows posting to target.
+            st, _, upd2 = h.admin_post("/api/update-scope", {"id": instinct_id, "scope": "send", "target_agent_id": recv_id})
+            assert st == 200 and upd2["agent"]["scope"] == "send", (st, upd2)
+            assert h.mcp_call(local_token, "get_task", id=in_task)[0]["task"]["status"] == "failed"
+            assert h.mcp_call(instinct_token, "claim_task")[1] is True
+            ok_send, err = h.mcp_call(instinct_token, "post_task", to="worker_recv", kind="allowed_now")
+            assert not err and ok_send["task"]["recipient"] == "worker_recv"
+
             # 10. Never-activated pending agent cancelled via Admin UI frees the name!
             pend_inv = h.invite("receive")
             st, _, pend = h.api_post(

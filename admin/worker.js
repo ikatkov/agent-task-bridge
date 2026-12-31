@@ -22,6 +22,7 @@ import {
   listAdminState,
   mintAgent,
   revokeAgent,
+  updateAgentScope,
 } from "../src/db.js";
 
 const SECURITY_HEADERS = {
@@ -211,6 +212,18 @@ export default {
           const cancelled = await adminCancelTask(env.DB, id);
           if (!cancelled) return reject(409, "task_not_cancellable");
           return json({ task: cancelled }, 200);
+        }
+
+        case "/api/update-scope": {
+          const { id, scope, target_agent_id = null } = body;
+          const allowed = Object.keys(body).every((k) => k === "id" || k === "scope" || k === "target_agent_id");
+          if (!allowed || !isValidId(id) || !isValidScope(scope)) return reject(400, "invalid_request");
+          if (scope === "send" ? !isValidId(target_agent_id) || target_agent_id === id : target_agent_id !== null) {
+            return reject(400, "invalid_request");
+          }
+          const updated = await updateAgentScope(env.DB, id, { scope, targetAgentId: target_agent_id });
+          if (!updated) return reject(409, "scope_update_failed");
+          return json({ agent: updated }, 200);
         }
 
         default:

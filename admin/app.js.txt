@@ -3,6 +3,32 @@ const el = (id) => document.getElementById(id);
 let issuedInvite = null;
 let issuedMint = null;
 let currentState = null;
+let editingAgentId = null;
+let activeTab = location.hash === "#agents" ? "agents" : "messages";
+let selectedChannel = "all";
+
+const SCOPE_LABELS = {
+  exchange: "Bi-directional",
+  receive: "Agent replies only",
+  send: "Agent asks only",
+};
+
+function formatScope(scope, targetName) {
+  if (scope === "send" && targetName) return `Agent asks only → ${targetName}`;
+  return SCOPE_LABELS[scope] || scope;
+}
+
+function avatarClass(name) {
+  let hash = 0;
+  for (let i = 0; i < name.length; i++) hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
+  return "av-" + (hash % 7);
+}
+
+function initials(name) {
+  const parts = String(name || "?").split(/[-_\s]+/).filter(Boolean);
+  if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  return String(name || "?").slice(0, 2).toUpperCase();
+}
 
 function setNotice(text, isError = false) {
   const node = el("notice");
@@ -21,6 +47,14 @@ function fmtIso(isoStr) {
   return Number.isNaN(d.getTime()) ? isoStr : d.toLocaleString();
 }
 
+function fmtShortTime(isoStr) {
+  if (!isoStr) return "";
+  const d = new Date(isoStr);
+  return Number.isNaN(d.getTime())
+    ? isoStr
+    : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
 function fmtJson(value) {
   if (value === null || value === undefined) return "";
   if (typeof value === "string") return value;
@@ -29,6 +63,45 @@ function fmtJson(value) {
   } catch {
     return String(value);
   }
+}
+
+// Extract clean human prose from common payload/result fields while keeping full JSON inspectable.
+function extractProse(obj, keys) {
+  if (obj === null || obj === undefined) return { text: "", hasExtra: false };
+  if (typeof obj === "string") return { text: obj, hasExtra: false };
+  if (typeof obj !== "object" || Array.isArray(obj)) return { text: fmtJson(obj), hasExtra: false };
+  for (const key of keys) {
+    if (typeof obj[key] === "string" && obj[key].trim()) {
+      const otherKeys = Object.keys(obj).filter((k) => k !== key);
+      return { text: obj[key], hasExtra: otherKeys.length > 0 };
+    }
+  }
+  return { text: fmtJson(obj), hasExtra: false };
+}
+
+function channelKeyFor(task) {
+  if (task.thread_id) return "thread:" + task.thread_id;
+  const pair = [task.sender, task.recipient].sort();
+  return "dm:" + pair.join("\u0000");
+}
+
+function channelLabelFor(key, tasks) {
+  if (key === "all") return "# all-messages";
+  if (key.startsWith("thread:")) return "# " + key.slice(7);
+  if (key.startsWith("dm:")) return key.slice(3).split("\u0000").join(" ↔ ");
+  return key;
+}
+
+function switchTab(tab) {
+  activeTab = tab;
+  const isMessages = tab === "messages";
+  el("view-messages").hidden = !isMessages;
+  el("view-agents").hidden = isMessages;
+  el("tab-messages").className = isMessages ? "tab active" : "tab";
+  el("tab-agents").className = isMessages ? "tab" : "tab active";
+  el("tab-messages").setAttribute("aria-selected", String(isMessages));
+  el("tab-agents").setAttribute("aria-selected", String(!isMessages));
+  history.replaceState(null, "", isMessages ? "#messages" : "#agents");
 }
 
 async function apiGet(path) {
@@ -83,28 +156,6 @@ function populateTargetSelect(selectEl, receivers) {
   if (receivers.some((a) => a.id === previous)) selectEl.value = previous;
 }
 
-function populateAgentFilter(selectEl, agents, tasks) {
-  const previous = selectEl.value;
-  const names = new Set();
-  for (const a of agents) names.add(a.name);
-  for (const t of tasks) {
-    if (t.sender) names.add(t.sender);
-    if (t.recipient) names.add(t.recipient);
-  }
-  selectEl.replaceChildren();
-  const all = document.createElement("option");
-  all.value = "";
-  all.textContent = "All agents";
-  selectEl.append(all);
-  for (const name of [...names].sort()) {
-    const opt = document.createElement("option");
-    opt.value = name;
-    opt.textContent = name;
-    selectEl.append(opt);
-  }
-  if (names.has(previous)) selectEl.value = previous;
-}
-
 function badge(text, cls = "") {
   const span = document.createElement("span");
   span.className = cls ? `badge ${cls}` : "badge";
@@ -112,73 +163,174 @@ function badge(text, cls = "") {
   return span;
 }
 
-function taskBox(label, content) {
-  const wrap = document.createElement("div");
-  wrap.className = "task-box";
-  const lbl = document.createElement("div");
-  lbl.className = "task-box-label";
-  lbl.textContent = label;
-  const pre = document.createElement("pre");
-  pre.textContent = content;
-  wrap.append(lbl, pre);
-  return wrap;
+function buildChannels(tasks) {
+  const map = new Map();
+  for (const t of tasks) {
+    const key = channelKeyFor(t);
+    let entry = map.get(key);
+    if (!entry) {
+      entry = { key, label: channelLabelFor(key, tasks), tasks: [], hasOpen: false, latest: t };
+      map.set(key, entry);
+    }
+    entry.tasks.push(t);
+    if (t.status === "pending" || t.status === "claimed") entry.hasOpen = true;
+  }
+  return [...map.values()];
 }
 
-function renderTasks(tasks) {
-  const box = el("tasks");
-  const agentFilter = el("filter-agent").value;
+function renderChannels(tasks) {
+  const channels = buildChannels(tasks);
+  if (selectedChannel !== "all" && !channels.some((c) => c.key === selectedChannel)) {
+    selectedChannel = "all";
+  }
+
+  const list = el("channel-list");
+  list.replaceChildren();
+
+  const allOpen = tasks.some((t) => t.status === "pending" || t.status === "claimed");
+  const items = [
+    {
+      key: "all",
+      label: "# all-messages",
+      count: tasks.length,
+      hasOpen: allOpen,
+      preview: tasks[0] ? `${tasks[0].sender} → ${tasks[0].recipient}` : "No messages yet",
+    },
+    ...channels.map((ch) => {
+      const latestProse = extractProse(ch.latest.payload, ["text", "request", "message", "prompt", "query"]).text;
+      return {
+        key: ch.key,
+        label: ch.label,
+        count: ch.tasks.length,
+        hasOpen: ch.hasOpen,
+        preview: `${ch.latest.sender}: ${latestProse.replace(/\s+/g, " ").slice(0, 60)}`,
+      };
+    }),
+  ];
+
+  for (const item of items) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = item.key === selectedChannel ? "channel-btn active" : "channel-btn";
+    btn.onclick = () => {
+      selectedChannel = item.key;
+      renderMessagesView(currentState?.tasks || []);
+    };
+
+    const top = document.createElement("div");
+    top.className = "channel-top";
+    const name = document.createElement("span");
+    name.className = "channel-name";
+    name.textContent = item.label;
+    top.append(name);
+
+    const right = document.createElement("span");
+    right.className = "channel-right";
+    if (item.hasOpen) {
+      const dot = document.createElement("span");
+      dot.className = "channel-dot";
+      dot.title = "Open or in-progress message";
+      right.append(dot);
+    }
+    const cnt = document.createElement("span");
+    cnt.className = "channel-count";
+    cnt.textContent = String(item.count);
+    right.append(cnt);
+    top.append(right);
+
+    const prev = document.createElement("div");
+    prev.className = "channel-preview";
+    prev.textContent = item.preview;
+
+    btn.append(top, prev);
+    list.append(btn);
+  }
+}
+
+function makeAvatar(name) {
+  const av = document.createElement("div");
+  av.className = "avatar " + avatarClass(name);
+  av.textContent = initials(name);
+  return av;
+}
+
+function makeRawDetails(label, obj, openByDefault) {
+  const details = document.createElement("details");
+  details.className = "raw-details";
+  if (openByDefault) details.open = true;
+  const summary = document.createElement("summary");
+  summary.textContent = label;
+  const pre = document.createElement("pre");
+  pre.className = "raw-pre";
+  pre.textContent = fmtJson(obj);
+  details.append(summary, pre);
+  return details;
+}
+
+function renderMessagesView(tasks) {
+  renderChannels(tasks);
+
   const statusFilter = el("filter-status").value;
-  const filtered = tasks.filter((t) => {
-    if (agentFilter && t.sender !== agentFilter && t.recipient !== agentFilter) return false;
+  const showRaw = el("toggle-raw").checked;
+
+  el("channel-title").textContent = channelLabelFor(selectedChannel, tasks);
+  const matching = tasks.filter((t) => {
+    if (selectedChannel !== "all" && channelKeyFor(t) !== selectedChannel) return false;
     if (statusFilter && t.status !== statusFilter) return false;
     return true;
   });
 
-  if (!filtered.length) {
+  // Chronological (oldest -> newest) inside a conversation channel, just like Slack!
+  const ordered = [...matching].reverse();
+  const feed = el("chat-feed");
+  if (!ordered.length) {
     const p = document.createElement("p");
     p.className = "empty";
-    p.textContent = tasks.length ? "No messages match the current filters." : "No messages between agents yet.";
-    box.replaceChildren(p);
+    p.textContent = tasks.length
+      ? "No messages match the current channel and status filter."
+      : "No messages between agents yet. Connect agents on the Agents & Invites tab to start a conversation.";
+    feed.replaceChildren(p);
     return;
   }
 
-  const ul = document.createElement("ul");
-  ul.className = "list";
   const nowMs = Date.now();
-  for (const t of filtered) {
-    const li = document.createElement("li");
-    li.className = "task-item";
+  const frag = document.createDocumentFragment();
 
-    const head = document.createElement("div");
-    head.className = "task-head";
+  for (const t of ordered) {
+    const group = document.createElement("article");
+    group.className = "exchange-group";
 
-    const left = document.createElement("div");
-    const route = document.createElement("div");
-    route.className = "task-route";
-    route.textContent = `${t.sender} → ${t.recipient}`;
+    // 1. Sender message row
+    const askRow = document.createElement("div");
+    askRow.className = "msg-row";
+    askRow.append(makeAvatar(t.sender));
 
-    const meta = document.createElement("div");
-    meta.className = "meta";
-    meta.append(badge(t.status, t.status), badge(t.kind));
-    if (t.thread_id) meta.append(badge(`thread: ${t.thread_id}`));
-    const parts = [
-      `id ${t.id.slice(0, 8)}`,
-      `attempts ${t.attempts}/${t.max_attempts}`,
-      fmtIso(t.created_at),
-    ];
-    if (t.updated_at && t.updated_at !== t.created_at) {
-      parts.push(`updated ${fmtIso(t.updated_at)}`);
+    const askBody = document.createElement("div");
+    askBody.className = "msg-body";
+
+    const askHead = document.createElement("div");
+    askHead.className = "msg-head";
+    const author = document.createElement("span");
+    author.className = "msg-author";
+    author.textContent = t.sender;
+    const toSpan = document.createElement("span");
+    toSpan.className = "msg-to";
+    toSpan.textContent = `→ ${t.recipient}`;
+    const ts = document.createElement("span");
+    ts.className = "msg-time";
+    ts.textContent = fmtShortTime(t.created_at);
+    ts.title = fmtIso(t.created_at);
+    askHead.append(author, toSpan, ts, badge(t.status, t.status), badge(t.kind));
+    if (t.thread_id && selectedChannel === "all") {
+      askHead.append(badge(`#${t.thread_id}`));
     }
-    meta.append(document.createTextNode(parts.join(" · ")));
-    left.append(route, meta);
-    head.append(left);
 
     const leaseExpired = t.status === "claimed" && t.lease_until && Date.parse(t.lease_until) <= nowMs;
     if (t.status === "pending" || leaseExpired) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "secondary";
-      btn.textContent = "Cancel task";
+      btn.className = "secondary msg-cancel";
+      btn.textContent = "Cancel";
       btn.onclick = async () => {
         if (!confirm(`Cancel task ${t.id.slice(0, 8)} (${t.sender} → ${t.recipient})?`)) return;
         try {
@@ -189,20 +341,88 @@ function renderTasks(tasks) {
           setNotice("Could not cancel task: " + e.message, true);
         }
       };
-      head.append(btn);
+      askHead.append(btn);
     }
 
-    const blocks = document.createElement("div");
-    blocks.className = "task-blocks";
-    blocks.append(taskBox("Payload", fmtJson(t.payload)));
+    askBody.append(askHead);
+
+    const payloadProse = extractProse(t.payload, ["text", "request", "message", "prompt", "query"]);
+    if (showRaw) {
+      const pre = document.createElement("pre");
+      pre.className = "raw-pre";
+      pre.textContent = fmtJson(t.payload);
+      askBody.append(pre);
+    } else {
+      const p = document.createElement("p");
+      p.className = "msg-text";
+      p.textContent = payloadProse.text;
+      askBody.append(p);
+      if (payloadProse.hasExtra) {
+        askBody.append(makeRawDetails("Additional payload fields", t.payload, false));
+      }
+    }
+
+    askRow.append(askBody);
+    group.append(askRow);
+
+    // 2. Recipient reply row (or pending/claimed status line)
     if (t.result !== null && t.result !== undefined) {
-      blocks.append(taskBox("Result", fmtJson(t.result)));
+      const repRow = document.createElement("div");
+      repRow.className = "msg-row reply";
+      repRow.append(makeAvatar(t.recipient));
+
+      const repBody = document.createElement("div");
+      repBody.className = "msg-body";
+
+      const repHead = document.createElement("div");
+      repHead.className = "msg-head";
+      const repAuthor = document.createElement("span");
+      repAuthor.className = "msg-author";
+      repAuthor.textContent = t.recipient;
+      const repTs = document.createElement("span");
+      repTs.className = "msg-time";
+      repTs.textContent = fmtShortTime(t.updated_at);
+      repTs.title = fmtIso(t.updated_at);
+      repHead.append(repAuthor, repTs, badge(t.status, t.status));
+      if (t.attempts > 1) {
+        repHead.append(badge(`attempt ${t.attempts}/${t.max_attempts}`));
+      }
+      repBody.append(repHead);
+
+      const resProse = extractProse(t.result, ["reply", "text", "summary", "answer", "message", "error"]);
+      if (showRaw) {
+        const pre = document.createElement("pre");
+        pre.className = "raw-pre";
+        pre.textContent = fmtJson(t.result);
+        repBody.append(pre);
+      } else {
+        const p = document.createElement("p");
+        p.className = "msg-text";
+        p.textContent = resProse.text;
+        repBody.append(p);
+        if (resProse.hasExtra) {
+          repBody.append(makeRawDetails("Additional result fields", t.result, false));
+        }
+      }
+
+      repRow.append(repBody);
+      group.append(repRow);
+    } else if (t.status === "pending") {
+      const st = document.createElement("div");
+      st.className = "msg-pending";
+      st.textContent = `Waiting for ${t.recipient} to poll…`;
+      group.append(st);
+    } else if (t.status === "claimed") {
+      const st = document.createElement("div");
+      st.className = "msg-pending";
+      st.textContent = `${t.recipient} is working on this (attempt ${t.attempts}/${t.max_attempts})…`;
+      group.append(st);
     }
 
-    li.append(head, blocks);
-    ul.append(li);
+    frag.append(group);
   }
-  box.replaceChildren(ul);
+
+  feed.replaceChildren(frag);
 }
 
 function renderInvites(invites) {
@@ -225,7 +445,7 @@ function renderInvites(invites) {
     meta.className = "meta";
     meta.append(
       badge("invited", "pending"),
-      badge(inv.target_name ? `send → ${inv.target_name}` : inv.scope),
+      badge(formatScope(inv.scope, inv.target_name)),
       document.createTextNode(`expires ${fmtTime(inv.expires_at)}`)
     );
     info.append(title, meta);
@@ -284,7 +504,7 @@ function renderAgents(agents) {
     meta.append(
       badge(agent.state, agent.state),
       badge(agent.enrollment),
-      badge(agent.target_name ? `send → ${agent.target_name}` : agent.scope)
+      badge(formatScope(agent.scope, agent.target_name))
     );
     if (agent.target_orphaned) {
       meta.append(badge("orphaned target", "warn"));
@@ -301,7 +521,94 @@ function renderAgents(agents) {
     meta.append(document.createTextNode(details.join(" · ")));
     info.append(meta);
 
+    if (agent.state === "active" && editingAgentId === agent.id) {
+      const panel = document.createElement("div");
+      panel.className = "edit-panel";
+
+      const scopeLbl = document.createElement("label");
+      scopeLbl.textContent = "Permission";
+      const scopeSel = document.createElement("select");
+      for (const [val, label] of Object.entries(SCOPE_LABELS)) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = val === "send" ? "Agent asks only (one recipient)" : label;
+        scopeSel.append(opt);
+      }
+      scopeSel.value = agent.scope;
+      scopeLbl.append(scopeSel);
+
+      const targetLbl = document.createElement("label");
+      targetLbl.textContent = "Target recipient";
+      const targetSel = document.createElement("select");
+      const receivers = (currentState?.agents || []).filter(
+        (a) => a.state === "active" && a.scope !== "send" && a.id !== agent.id
+      );
+      populateTargetSelect(targetSel, receivers);
+      if (agent.target_agent_id && receivers.some((a) => a.id === agent.target_agent_id)) {
+        targetSel.value = agent.target_agent_id;
+      }
+      targetLbl.append(targetSel);
+      targetLbl.hidden = scopeSel.value !== "send";
+      scopeSel.onchange = () => {
+        targetLbl.hidden = scopeSel.value !== "send";
+      };
+
+      const actBox = document.createElement("div");
+      actBox.className = "actions";
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.textContent = "Save";
+      saveBtn.onclick = async () => {
+        const nextScope = scopeSel.value;
+        const nextTarget = nextScope === "send" ? targetSel.value : null;
+        if (nextScope === "send" && !nextTarget) {
+          setNotice("Select an active receiving target for Agent asks only.", true);
+          return;
+        }
+        saveBtn.disabled = true;
+        try {
+          await apiPost("/api/update-scope", {
+            id: agent.id,
+            scope: nextScope,
+            target_agent_id: nextTarget,
+          });
+          editingAgentId = null;
+          setNotice(`Updated permission for ${agent.name} to ${SCOPE_LABELS[nextScope]}.`);
+          await refresh();
+        } catch (e) {
+          setNotice("Could not update permission: " + e.message, true);
+          saveBtn.disabled = false;
+        }
+      };
+
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "secondary";
+      cancelBtn.textContent = "Cancel";
+      cancelBtn.onclick = () => {
+        editingAgentId = null;
+        renderAgents(currentState.agents);
+      };
+
+      actBox.append(saveBtn, cancelBtn);
+      panel.append(scopeLbl, targetLbl, actBox);
+      info.append(panel);
+    }
+
     if (agent.state !== "revoked") {
+      const btnGroup = document.createElement("div");
+      btnGroup.className = "actions";
+      if (agent.state === "active" && editingAgentId !== agent.id) {
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "secondary";
+        editBtn.textContent = "Edit permission";
+        editBtn.onclick = () => {
+          editingAgentId = agent.id;
+          renderAgents(currentState.agents);
+        };
+        btnGroup.append(editBtn);
+      }
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "danger";
@@ -314,13 +621,15 @@ function renderAgents(agents) {
         if (!confirm(msg)) return;
         try {
           await apiPost("/api/revoke", { id: agent.id });
+          if (editingAgentId === agent.id) editingAgentId = null;
           setNotice(`Access revoked for ${agent.name}.`);
           await refresh();
         } catch (e) {
           setNotice("Revocation failed: " + e.message, true);
         }
       };
-      li.append(info, btn);
+      btnGroup.append(btn);
+      li.append(info, btnGroup);
     } else {
       li.append(info);
     }
@@ -335,12 +644,24 @@ async function refresh() {
     currentState = state;
     el("owner").textContent = state.owner || "";
     el("endpoint").textContent = `MCP Endpoint: ${state.mcp_url}`;
+
+    const tasks = state.tasks || [];
+    const openCount = tasks.filter((t) => t.status === "pending" || t.status === "claimed").length;
+    const msgPill = el("tab-messages-count");
+    msgPill.textContent = String(openCount || tasks.length);
+    msgPill.hidden = tasks.length === 0;
+
+    const activeAgents = state.agents.filter((a) => a.state === "active").length;
+    const agPill = el("tab-agents-count");
+    agPill.textContent = String(activeAgents);
+    agPill.hidden = activeAgents === 0;
+
     const receivers = state.agents.filter((a) => a.state === "active" && a.scope !== "send");
     populateTargetSelect(el("invite-target"), receivers);
     populateTargetSelect(el("mint-target"), receivers);
-    populateAgentFilter(el("filter-agent"), state.agents, state.tasks || []);
     if (issuedInvite && !state.invites.some((i) => i.id === issuedInvite.id)) hideInvite();
-    renderTasks(state.tasks || []);
+
+    renderMessagesView(tasks);
     renderInvites(state.invites);
     renderAgents(state.agents);
     el("invite-btn").disabled = false;
@@ -351,6 +672,9 @@ async function refresh() {
     setNotice("Refresh failed: " + e.message, true);
   }
 }
+
+el("tab-messages").onclick = () => switchTab("messages");
+el("tab-agents").onclick = () => switchTab("agents");
 
 el("invite-scope").onchange = () => {
   const isSend = el("invite-scope").value === "send";
@@ -364,11 +688,11 @@ el("mint-scope").onchange = () => {
   el("mint-target").required = isSend;
 };
 
-el("filter-agent").onchange = () => {
-  if (currentState) renderTasks(currentState.tasks || []);
-};
 el("filter-status").onchange = () => {
-  if (currentState) renderTasks(currentState.tasks || []);
+  if (currentState) renderMessagesView(currentState.tasks || []);
+};
+el("toggle-raw").onchange = () => {
+  if (currentState) renderMessagesView(currentState.tasks || []);
 };
 
 el("invite-form").onsubmit = async (event) => {
@@ -376,7 +700,7 @@ el("invite-form").onsubmit = async (event) => {
   const scope = el("invite-scope").value;
   const target = scope === "send" ? el("invite-target").value : null;
   if (scope === "send" && !target) {
-    setNotice("Select an active receiving target for a send-only invite.", true);
+    setNotice("Select an active receiving target for Agent asks only.", true);
     return;
   }
   el("invite-btn").disabled = true;
@@ -400,7 +724,7 @@ el("mint-form").onsubmit = async (event) => {
   const scope = el("mint-scope").value;
   const target = scope === "send" ? el("mint-target").value : null;
   if (scope === "send" && !target) {
-    setNotice("Select an active receiving target for a send-only agent.", true);
+    setNotice("Select an active receiving target for Agent asks only.", true);
     return;
   }
   const ttlRaw = el("mint-ttl").value.trim();
@@ -476,7 +800,8 @@ el("hide-invite").onclick = hideInvite;
 el("hide-mint").onclick = hideMint;
 el("refresh").onclick = refresh;
 
+switchTab(activeTab);
 refresh();
 setInterval(() => {
-  if (document.visibilityState === "visible") refresh();
+  if (document.visibilityState === "visible" && !editingAgentId) refresh();
 }, 10000);
