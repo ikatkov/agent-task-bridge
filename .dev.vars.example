@@ -1,5 +1,7 @@
-# Required. Comma-separated agent:token pairs, each token at least 16 characters, e.g.
-#   claude:<token>,muse:<token>
-# Generate each token with: openssl rand -hex 24
-# Left empty on purpose: the deploy button pre-fills this value, and a sample token here would go live.
+# Generate independent secrets with openssl rand -hex 32. Keep this file blank.
+# Required static identity pairs, e.g. muse:<secret> or muse:<secret>,bot:<different-secret>
 TOKENS=
+# Optional enrollment secret for POST /register. Leave empty to disable new registrations.
+REGISTRATION_TOKEN=
+# Optional. Set to muse for send-only clients, or leave blank for two-way messaging.
+CLAIMERS=

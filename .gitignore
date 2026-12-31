@@ -3,4 +3,7 @@ inbox.db*
 __pycache__/
 node_modules/
 .wrangler/
-.dev.vars
+.dev.vars*
+!.dev.vars.example
+.cloudflare/
+.context/muse/

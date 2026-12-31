@@ -1,0 +1,4 @@
+interface:
+  display_name: "Muse"
+  short_description: "Register this agent and exchange tasks with Muse"
+  default_prompt: "Use $muse to register this session with Muse."
