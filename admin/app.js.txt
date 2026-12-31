@@ -12,6 +12,15 @@ let reviewData = null;
 let reviewLoaded = false;
 let editingAgentId = null;
 let revokedExpanded = false;
+let mobileMenuOpen = false;
+let mobileConnectCard = null;
+
+const TAB_TITLES = {
+  messages: "Messages",
+  review: "Review Queue",
+  agents: "Agents & Invites",
+  audit: "Audit Log",
+};
 let activeTab =
   location.hash === "#review"
     ? "review"
@@ -649,20 +658,104 @@ function previewText(text) {
 
 /* ---------- Tabs & API ---------- */
 
+function setMobileMenu(open) {
+  mobileMenuOpen = Boolean(open);
+  const menu = el("mobile-nav-menu");
+  const backdrop = el("mobile-nav-backdrop");
+  const trigger = el("mobile-nav-trigger");
+  if (menu) menu.hidden = !mobileMenuOpen;
+  if (backdrop) backdrop.hidden = !mobileMenuOpen;
+  if (trigger) trigger.setAttribute("aria-expanded", String(mobileMenuOpen));
+}
+
+function syncMobileConnectPane() {
+  const pane = el("connect-pane");
+  if (!pane) return;
+  const openInvite = mobileConnectCard === "invite" || Boolean(issuedInvite);
+  const openMint = mobileConnectCard === "mint" || Boolean(issuedMint);
+  pane.classList.toggle("open-invite", openInvite);
+  pane.classList.toggle("open-mint", openMint);
+  const invBtn = el("toggle-invite-card");
+  const mintBtn = el("toggle-mint-card");
+  if (invBtn) invBtn.setAttribute("aria-expanded", String(openInvite));
+  if (mintBtn) mintBtn.setAttribute("aria-expanded", String(openMint));
+}
+
+function syncMobileDock() {
+  const titleEl = el("mobile-view-title");
+  if (titleEl) titleEl.textContent = TAB_TITLES[activeTab] || "Agent Task Bridge";
+  const curEl = el("mobile-nav-current");
+  if (curEl) curEl.textContent = TAB_TITLES[activeTab] || "Menu";
+
+  const counts = currentState?.task_counts || { total_tasks: 0, open_tasks: 0 };
+  const revCounts = currentState?.review_counts || { held: 0, promotions_ready: 0 };
+  const revTotal = (revCounts.held || 0) + (revCounts.promotions_ready || 0);
+  const activeAgents = (currentState?.agents || []).filter((a) => a.state === "active").length;
+
+  const msgCount = counts.open_tasks || counts.total_tasks;
+  const setPill = (id, count, open) => {
+    const node = el(id);
+    if (!node) return;
+    node.textContent = String(count);
+    node.className = open ? "mnav-pill open" : "mnav-pill";
+    node.hidden = count === 0;
+  };
+  setPill("mnav-messages-count", msgCount, counts.open_tasks > 0);
+  setPill("mnav-review-count", revTotal, true);
+  setPill("mnav-agents-count", activeAgents, false);
+
+  const badgeEl = el("mobile-nav-badge");
+  if (badgeEl) {
+    let curCount = 0;
+    let curOpen = false;
+    if (activeTab === "messages") {
+      curCount = msgCount;
+      curOpen = counts.open_tasks > 0;
+    } else if (activeTab === "review") {
+      curCount = revTotal;
+      curOpen = true;
+    } else if (activeTab === "agents") {
+      curCount = activeAgents;
+    }
+    badgeEl.textContent = String(curCount);
+    badgeEl.className = curOpen ? "mnav-pill open" : "mnav-pill";
+    badgeEl.hidden = curCount === 0;
+  }
+
+  const urgentPill = el("mobile-review-pill");
+  const urgentLabel = el("mobile-review-label");
+  if (urgentPill && urgentLabel) {
+    const showUrgent = revTotal > 0 && activeTab !== "review";
+    urgentPill.hidden = !showUrgent;
+    if (showUrgent) {
+      urgentLabel.textContent = revCounts.held > 0
+        ? `${revCounts.held} to review`
+        : `${revCounts.promotions_ready} ready`;
+    }
+  }
+}
+
 function switchTab(tab) {
   activeTab = tab;
+  setMobileMenu(false);
   const views = [
-    ["messages", "tab-messages", "view-messages"],
-    ["review", "tab-review", "view-review"],
-    ["agents", "tab-agents", "view-agents"],
-    ["audit", "tab-audit", "view-audit"],
+    ["messages", "tab-messages", "mnav-messages", "view-messages"],
+    ["review", "tab-review", "mnav-review", "view-review"],
+    ["agents", "tab-agents", "mnav-agents", "view-agents"],
+    ["audit", "tab-audit", "mnav-audit", "view-audit"],
   ];
-  for (const [name, tabId, viewId] of views) {
+  for (const [name, tabId, mnavId, viewId] of views) {
     const on = name === tab;
     el(viewId).hidden = !on;
     el(tabId).className = on ? "tab active" : "tab";
     el(tabId).setAttribute("aria-selected", String(on));
+    const mBtn = el(mnavId);
+    if (mBtn) {
+      mBtn.className = on ? "mobile-nav-item active" : "mobile-nav-item";
+      mBtn.setAttribute("aria-checked", String(on));
+    }
   }
+  syncMobileDock();
   history.replaceState(null, "", "#" + tab);
   if (tab === "review" && !reviewLoaded) refreshReview();
   if (tab === "audit" && !auditLoaded) refreshAudit();
@@ -1737,7 +1830,7 @@ async function refreshState() {
   const commitHref = repoHref && sha && /^[0-9a-f]{7,40}$/i.test(sha)
     ? safeUrl(repoHref.replace(/\/+$/, "") + "/commit/" + sha)
     : null;
-  for (const [nodeId, prefix] of [["build-info", null], ["build-footer", "Deployed build: "]]) {
+  for (const [nodeId, prefix] of [["build-info", null], ["build-footer", "Deployed build: "], ["mnav-build", null]]) {
     const node = el(nodeId);
     if (!node) continue;
     if (repoHref || sha) {
@@ -1796,8 +1889,12 @@ async function refreshState() {
   if (issuedInvite && !state.invites.some((i) => i.id === issuedInvite.id)) hideInvite();
 
   for (const agent of [...state.agents].reverse()) avatarClass(agent.name);
+  const invSec = el("invites-section");
+  if (invSec) invSec.classList.toggle("empty-mobile", !state.invites.length);
   renderInvites(state.invites);
   renderAgents(state.agents);
+  syncMobileDock();
+  syncMobileConnectPane();
   el("invite-btn").disabled = false;
   el("mint-btn").disabled = false;
 }
@@ -1817,6 +1914,10 @@ async function refresh() {
     el("endpoint").textContent = "Failed to load bridge state. Check Cloudflare Access session.";
     el("live-status").textContent = "Not updating";
     el("live-status").className = "live-status stale";
+    const dot = el("live-dot");
+    if (dot) dot.className = "live-dot stale";
+    const mLive = el("mnav-live");
+    if (mLive) mLive.textContent = "Not updating";
     setNotice("Refresh failed: " + e.message, true);
     noticeFromRefresh = true;
     return;
@@ -1836,8 +1937,13 @@ async function refresh() {
   }
 
   if (stateOk) {
-    el("live-status").textContent = `Updated ${new Date().toLocaleTimeString()}`;
+    const stamp = `Updated ${new Date().toLocaleTimeString()}`;
+    el("live-status").textContent = stamp;
     el("live-status").className = "live-status live";
+    const dot = el("live-dot");
+    if (dot) dot.className = "live-dot live";
+    const mLive = el("mnav-live");
+    if (mLive) mLive.textContent = stamp;
     if (noticeFromRefresh) setNotice("");
   }
 }
@@ -1850,6 +1956,24 @@ el("tab-messages").onclick = () => switchTab("messages");
 el("tab-review").onclick = () => switchTab("review");
 el("tab-agents").onclick = () => switchTab("agents");
 el("tab-audit").onclick = () => switchTab("audit");
+el("mnav-messages").onclick = () => switchTab("messages");
+el("mnav-review").onclick = () => switchTab("review");
+el("mnav-agents").onclick = () => switchTab("agents");
+el("mnav-audit").onclick = () => switchTab("audit");
+el("mobile-review-pill").onclick = () => switchTab("review");
+el("mobile-nav-trigger").onclick = () => setMobileMenu(!mobileMenuOpen);
+el("mobile-nav-backdrop").onclick = () => setMobileMenu(false);
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && mobileMenuOpen) setMobileMenu(false);
+});
+el("toggle-invite-card").onclick = () => {
+  mobileConnectCard = mobileConnectCard === "invite" ? null : "invite";
+  syncMobileConnectPane();
+};
+el("toggle-mint-card").onclick = () => {
+  mobileConnectCard = mobileConnectCard === "mint" ? null : "mint";
+  syncMobileConnectPane();
+};
 el("review-refresh").onclick = () => refreshReview();
 el("audit-refresh").onclick = () => refreshAudit(false);
 el("audit-load-more").onclick = () => refreshAudit(true);
@@ -2030,8 +2154,16 @@ el("copy-mcp-url").onclick = async () => {
   }
 };
 
-el("hide-invite").onclick = hideInvite;
-el("hide-mint").onclick = hideMint;
+el("hide-invite").onclick = () => {
+  hideInvite();
+  if (mobileConnectCard === "invite") mobileConnectCard = null;
+  syncMobileConnectPane();
+};
+el("hide-mint").onclick = () => {
+  hideMint();
+  if (mobileConnectCard === "mint") mobileConnectCard = null;
+  syncMobileConnectPane();
+};
 el("refresh").onclick = refresh;
 
 switchTab(activeTab);

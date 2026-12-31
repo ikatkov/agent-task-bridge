@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#0e2a35">
   <title>Agent Task Bridge · Admin</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
@@ -14,6 +14,7 @@
     <div class="brand">
       <img class="mark" src="/favicon.svg" alt="" width="28" height="28">
       <span class="brand-name">Agent Task Bridge</span>
+      <span id="mobile-view-title" class="mobile-view-title">Messages</span>
     </div>
     <div class="tabs" role="tablist" aria-label="Sections">
       <button id="tab-messages" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="view-messages">
@@ -31,6 +32,7 @@
     </div>
     <div class="topbar-right">
       <span id="build-info" class="build-info" hidden></span>
+      <span id="live-dot" class="live-dot" aria-hidden="true"></span>
       <span id="live-status" class="live-status">Connecting…</span>
       <span id="owner" class="owner"></span>
       <button id="refresh" type="button" class="topbar-btn">Refresh</button>
@@ -104,8 +106,12 @@
 
     <!-- TAB 3: AGENTS & INVITES -->
     <section id="view-agents" class="admin-view" role="tabpanel" aria-labelledby="tab-agents" hidden>
-      <div class="connect-pane">
-        <section class="card">
+      <div id="connect-pane" class="connect-pane">
+        <div class="mobile-connect-bar">
+          <button id="toggle-invite-card" type="button" aria-expanded="false">+ Invite via chat</button>
+          <button id="toggle-mint-card" type="button" class="secondary" aria-expanded="false">Mint token</button>
+        </div>
+        <section id="card-invite" class="card">
           <h2>1. Invite an agent via chat</h2>
           <p class="hint">Works for any chat agent (Muse, Instinct, Paseo, Claude, Codex). The single-use link expires in 15 minutes and disappears once claimed.</p>
           <form id="invite-form">
@@ -144,7 +150,7 @@
           </article>
         </section>
 
-        <section class="card">
+        <section id="card-mint" class="card">
           <h2>2. Mint connector token <span class="badge">Settings UI only</span></h2>
           <p class="hint">Only for apps with an MCP Settings form (separate URL and Authorization header fields). For chat agents, use Card 1 instead.</p>
           <form id="mint-form">
@@ -194,8 +200,10 @@
       </div>
 
       <div class="roster-pane">
-        <h2>Active invitations</h2>
-        <div id="invites"></div>
+        <div id="invites-section" class="invites-section">
+          <h2>Active invitations</h2>
+          <div id="invites"></div>
+        </div>
 
         <div class="roster-head">
           <h2>Agents</h2>
@@ -234,6 +242,48 @@
       </div>
     </section>
   </main>
+
+  <div id="mobile-nav-backdrop" class="mobile-nav-backdrop" hidden></div>
+  <nav class="mobile-dock" aria-label="Mobile navigation">
+    <div id="mobile-nav-menu" class="mobile-nav-menu" role="menu" hidden>
+      <button id="mnav-messages" type="button" class="mobile-nav-item active" role="menuitemradio" aria-checked="true">
+        <svg class="mnav-ico" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3h7A2.5 2.5 0 0 1 16 5.5v5A2.5 2.5 0 0 1 13.5 13H9l-3.5 3v-3H6.5A2.5 2.5 0 0 1 4 10.5v-5Z"/></svg>
+        <span class="mnav-label">Messages</span>
+        <span id="mnav-messages-count" class="mnav-pill" hidden>0</span>
+      </button>
+      <button id="mnav-review" type="button" class="mobile-nav-item" role="menuitemradio" aria-checked="false">
+        <svg class="mnav-ico" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 2.8 16 5.2v4.6c0 3.7-2.5 6.4-6 7.5-3.5-1.1-6-3.8-6-7.5V5.2L10 2.8Z"/><path d="m7.5 10.1 1.7 1.7 3.4-3.6"/></svg>
+        <span class="mnav-label">Review Queue</span>
+        <span id="mnav-review-count" class="mnav-pill open" hidden>0</span>
+      </button>
+      <button id="mnav-agents" type="button" class="mobile-nav-item" role="menuitemradio" aria-checked="false">
+        <svg class="mnav-ico" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7" cy="7" r="2.7"/><circle cx="13.8" cy="8.2" r="2.1"/><path d="M2.8 15.8a4.5 4.5 0 0 1 8.4 0"/><path d="M11.7 15.5a3.4 3.4 0 0 1 5.6-.3"/></svg>
+        <span class="mnav-label">Agents &amp; Invites</span>
+        <span id="mnav-agents-count" class="mnav-pill" hidden>0</span>
+      </button>
+      <button id="mnav-audit" type="button" class="mobile-nav-item" role="menuitemradio" aria-checked="false">
+        <svg class="mnav-ico" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 5h10M6 10h10M6 15h6"/><circle cx="3.5" cy="5" r="0.8" fill="currentColor"/><circle cx="3.5" cy="10" r="0.8" fill="currentColor"/><circle cx="3.5" cy="15" r="0.8" fill="currentColor"/></svg>
+        <span class="mnav-label">Audit Log</span>
+      </button>
+      <div class="mnav-meta">
+        <span id="mnav-live" class="mnav-live">Connecting…</span>
+        <span id="mnav-build" class="mnav-build" hidden></span>
+      </div>
+    </div>
+
+    <div class="mobile-pills">
+      <button id="mobile-review-pill" type="button" class="glass-pill urgent" hidden>
+        <svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 2.8 16 5.2v4.6c0 3.7-2.5 6.4-6 7.5-3.5-1.1-6-3.8-6-7.5V5.2L10 2.8Z"/></svg>
+        <span id="mobile-review-label">1 to review</span>
+      </button>
+      <button id="mobile-nav-trigger" type="button" class="glass-pill primary" aria-haspopup="menu" aria-expanded="false" aria-controls="mobile-nav-menu">
+        <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M3.5 6h13M3.5 10h13M3.5 14h13"/></svg>
+        <span id="mobile-nav-current">Messages</span>
+        <span id="mobile-nav-badge" class="mnav-pill" hidden>0</span>
+        <svg class="mnav-caret" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2.5 7.5 3.5-3.5 3.5 3.5"/></svg>
+      </button>
+    </div>
+  </nav>
 
   <p id="notice" class="notice" role="status"></p>
 </body>
