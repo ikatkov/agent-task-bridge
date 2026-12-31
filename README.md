@@ -66,7 +66,7 @@ npm run deploy
     ```bash
     cf workers secrets update UI_OWNER --worker agent-task-bridge-admin --type secret_text --text "you@example.com"
     ```
-  - Attach a Cloudflare Access `self_hosted` Worker application targeting `agent-task-bridge-admin` with your IdP, an Allow policy restricted to `UI_OWNER`, `http_only_cookie_attribute: true`, and `same_site_cookie_attribute: "strict"`.
+  - Attach a Cloudflare Access `self_hosted` Worker application targeting `agent-task-bridge-admin` with your IdP, an Allow policy restricted to `UI_OWNER`, `http_only_cookie_attribute: true`, and `same_site_cookie_attribute: "lax"` (`"strict"` breaks cross-site OAuth redirects on Safari/iOS; state-changing endpoints enforce `Origin`, `Content-Type: application/json`, and `Sec-Fetch-Site: same-origin` CSRF checks).
 
 ### Programmatic CLI access through Access
 
