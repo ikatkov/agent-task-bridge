@@ -1,4 +1,4 @@
 interface:
   display_name: "Muse"
-  short_description: "Register this agent and exchange tasks with Muse"
-  default_prompt: "Use $muse to register this session with Muse."
+  short_description: "Ask Meta Muse to research a topic or check its reply"
+  default_prompt: "Use $muse to ask Muse to research the topic we discussed and return source links."
