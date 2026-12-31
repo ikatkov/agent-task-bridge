@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Operator CLI. Run with python3 -I agent-task-bridge from a trusted checkout."""
+import argparse
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+from urllib.parse import urlsplit
+
+
+def config(path):
+    if not path.is_absolute() or path.resolve(strict=True) != path:
+        sys.exit("Use an absolute, non-symlink configuration path.")
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+        st = os.fstat(f.fileno())
+        if not (stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid() and
+                stat.S_IMODE(st.st_mode) == 0o600 and st.st_nlink == 1):
+            sys.exit("Use a private, owner-only configuration file (0600).")
+        settings = json.loads(f.read(8192))
+    url, token = settings["endpoint"], settings["admin"]
+    if not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~-]+)*/mcp", url):
+        sys.exit("Invalid HTTPS MCP endpoint.")
+    parts = urlsplit(url)
+    if not parts.hostname or parts.port == 0 or {".", ".."}.intersection(parts.path.split("/")):
+        sys.exit("Invalid endpoint.")
+    if not re.fullmatch(r"[a-f0-9]{64}", token):
+        sys.exit("Expected a separate 32-byte hex admin secret.")
+    return url[:-4], token
+
+
+def request(base, admin, action, body):
+    url = urlsplit(base)
+    conn = http.client.HTTPSConnection(url.hostname, url.port, timeout=15)
+    try:
+        conn.request("POST", url.path + "/pair/admin/" + action, json.dumps(body).encode(),
+                     {"Authorization": "Bearer " + admin, "Content-Type": "application/json"})
+        res = conn.getresponse()
+        if res.status not in (200, 201):
+            sys.exit(f"Pairing {action} returned HTTP {res.status}. Check configuration, name and state.")
+        return json.loads(res.read(131072))
+    finally:
+        conn.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=Path.home()/".config/agent-task-bridge/pairing.json")
+    commands = parser.add_subparsers(dest="action", required=True)
+    commands.add_parser("ui", help="Open the private operator dashboard on loopback")
+    commands.add_parser("list", help="Show outstanding invitations and active agents")
+    invite = commands.add_parser("invite", help="Create a private 15-minute single-use invitation")
+    invite.add_argument("--scope", choices=["send", "receive", "exchange"], default="exchange")
+    invite.add_argument("--to", help="Required recipient for a send-only agent")
+    for action in ("status", "revoke"):
+        commands.add_parser(action).add_argument("id")
+    args = parser.parse_args()
+    base, admin = config(args.config)
+    if args.action == "ui":
+        dashboard(base, admin)
+        return
+    if args.action == "invite":
+        if (args.scope == "send") != bool(args.to):
+            parser.error("Use --to only and always with send.")
+        issued = request(base, admin, "invite", {"scope": args.scope, "target": args.to})
+        print(invitation(base, issued))
+        return
+    body = {}
+    if args.action != "list":
+        if not re.fullmatch("[0-9a-f]{32}", args.id):
+            sys.exit("Supply the public invitation ID only.")
+        body["id"] = args.id
+    print(json.dumps(request(base, admin, args.action, body), indent=2))
+
+
+def invitation(base, issued):
+    if not re.fullmatch("[0-9a-f]{32}", issued["id"]) or not re.fullmatch("invite_[0-9a-f]{64}", issued["secret"]):
+        sys.exit("Invalid invitation response.")
+    return f"{base}/p/{issued['id']}#{issued['secret']}"
+
+
+def dashboard(base, admin):
+    import http.server
+    import secrets
+    import time
+    import webbrowser
+
+    nonce = secrets.token_hex(32)
+    assets = Path(__file__).resolve().parent / "operator"
+    files = {"/": ("index.html", "text/html"), "/style.css": ("style.css", "text/css"),
+             "/app.js": ("app.js", "text/javascript")}
+
+    class UI(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def respond(self, status, data=b"", content="application/json"):
+            self.send_response(status)
+            self.send_header("Content-Type", content + "; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; "
+                             "base-uri 'none'; object-src 'none'; form-action 'none'")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def do_GET(self):
+            if self.headers.get("Host") != host or self.path not in files:
+                return self.respond(404)
+            filename, mime = files[self.path]
+            self.respond(200, (assets / filename).read_bytes(), mime)
+
+        def do_POST(self):
+            if (self.headers.get("Host") != host or self.headers.get("Origin") != origin
+                    or self.headers.get("Content-Type") != "application/json"
+                    or not secrets.compare_digest(self.headers.get("X-Operator", "").encode(), nonce.encode())
+                    or self.path not in ("/list", "/invite", "/revoke")):
+                return self.respond(403)
+            try:
+                size = int(self.headers.get("Content-Length", 0))
+                if not 0 < size <= 1024:
+                    return self.respond(400)
+                body = json.loads(self.rfile.read(size))
+                result = request(base, admin, self.path[1:], body)
+                if self.path == "/invite":
+                    result = {"id": result["id"], "link": invitation(base, result), "expires_at": result["expires_at"]}
+                result["bridge"] = base
+                self.respond(200, json.dumps(result).encode())
+            except (SystemExit, KeyError, ValueError, TypeError, OSError, http.client.HTTPException):
+                self.respond(400)
+
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), UI) as server:
+        host = f"127.0.0.1:{server.server_port}"
+        origin = "http://" + host
+        server.timeout = 1
+        deadline = time.monotonic() + 1800
+        print("Opening the operator dashboard for 30 minutes. Press Ctrl+C to close.", flush=True)
+        if not webbrowser.open(origin + "/#" + nonce):
+            sys.exit("No browser available. Use the invite, list and revoke commands instead.")
+        try:
+            while time.monotonic() < deadline:
+                server.handle_request()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, TypeError, KeyError, EOFError, http.client.HTTPException):
+        sys.exit("Pairing operation failed. Check the private config and HTTPS endpoint. Verify status before retrying.")

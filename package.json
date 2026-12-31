@@ -1,12 +1,12 @@
 {
-  "name": "muse-mcp-bridge-worker",
+  "name": "agent-task-bridge-worker",
   "private": true,
   "scripts": {
     "dev": "cf dev",
     "deploy": "cf deploy",
     "build": "cf build",
     "cf-typegen": "cf workers types",
-    "test": "python3 test_server.py && python3 test_muse.py && python3 test_server.py --worker"
+    "test": "python3 test_server.py && python3 test_helper.py && python3 test_server.py --worker && python3 test_pairing_review.py && python3 test_pairing_review.py --worker && python3 test_invites.py && python3 test_invites.py --worker"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",

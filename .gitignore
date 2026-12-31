@@ -6,4 +6,4 @@ node_modules/
 .dev.vars*
 !.dev.vars.example
 .cloudflare/
-.context/muse/
+.context/agent-task-bridge/

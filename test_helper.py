@@ -14,10 +14,10 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
-HELPER = Path(__file__).resolve().parent / "skills/muse/scripts/muse.py"
+HELPER = Path(__file__).resolve().parent / "skills/agent-task-bridge/scripts/bridge.py"
 SECRET = secrets.token_hex(32)
-MUSE = secrets.token_hex(32)
-with patch.dict(os.environ, TOKENS=f"muse:{MUSE}", REGISTRATION_TOKEN=SECRET, DB=":memory:",
+RESEARCH = secrets.token_hex(32)
+with patch.dict(os.environ, TOKENS=f"research:{RESEARCH}", REGISTRATION_TOKEN=SECRET, DB=":memory:",
                 RATE_LIMIT_PER_MINUTE="1000", CLAIMERS=""):
     import server
 
@@ -63,9 +63,9 @@ class WorkspaceTest(unittest.TestCase):
         self.cwd = self.root / "work"
         self.cwd.mkdir(mode=0o700)
         self.git("init", "-q")
-        self.folder = self.cwd / ".context/muse"
+        self.folder = self.cwd / ".context/agent-task-bridge"
         self.env = dict(PATH=os.environ["PATH"], SSL_CERT_FILE=str(self.cert),
-                        MUSE_MCP_URL=self.url, PASEO_AGENT_ID=secrets.token_hex(16))
+                        BRIDGE_MCP_URL=self.url, PASEO_AGENT_ID=secrets.token_hex(16))
         Handler.requests.clear()
 
     def git(self, *args):
@@ -115,27 +115,27 @@ class WorkspaceTest(unittest.TestCase):
 
     def test_identity_checks(self):
         self.register(error=True, PASEO_AGENT_ID="")
-        self.register(error=True, MUSE_SESSION_ID="generic")
+        self.register(error=True, BRIDGE_SESSION_ID="generic")
         self.cli("register", "../bad", stdin=SECRET, error=True)
         self.cli("register", "a" * 52, stdin=SECRET, error=True)
         self.assertFalse(Handler.requests)
-        self.register(MUSE_SESSION_ID="custom:12345")
-        self.register(MUSE_SESSION_ID="other:12345")
+        self.register(BRIDGE_SESSION_ID="custom:12345")
+        self.register(BRIDGE_SESSION_ID="other:12345")
         one, two = self.folder.glob("*.json")
         one.write_bytes(two.read_bytes())
         self.assertNotEqual(one.stem, json.loads(one.read_text())["session"])
         for sid in ("custom:12345", "other:12345"):
-            if hashlib.sha256(f"MUSE_SESSION_ID={sid}".encode()).hexdigest() == one.stem:
-                self.cli("call", "list_tasks", MUSE_SESSION_ID=sid, error=True)
+            if hashlib.sha256(f"BRIDGE_SESSION_ID={sid}".encode()).hexdigest() == one.stem:
+                self.cli("call", "list_tasks", BRIDGE_SESSION_ID=sid, error=True)
         self.assertEqual(Handler.requests, ["/register", "/register"])
 
     def test_git_and_permissions(self):
         self.folder.mkdir(parents=True, mode=0o700)
         (self.folder / "tracked").touch()
-        self.git("add", "-f", ".context/muse/tracked")
+        self.git("add", "-f", ".context/agent-task-bridge/tracked")
         self.register(error=True)
         self.assertFalse(Handler.requests)
-        self.git("rm", "--cached", "-q", ".context/muse/tracked")
+        self.git("rm", "--cached", "-q", ".context/agent-task-bridge/tracked")
         self.folder.chmod(0o755)
         self.register(error=True)
         self.folder.chmod(0o700)
@@ -170,9 +170,9 @@ class WorkspaceTest(unittest.TestCase):
         secret = self.root / "enrollment"
         secret.write_text(SECRET)
         secret.chmod(0o644)
-        self.cli("register", "test", MUSE_REGISTRATION_FILE=str(secret), error=True)
+        self.cli("register", "test", BRIDGE_REGISTRATION_FILE=str(secret), error=True)
         secret.chmod(0o600)
-        self.cli("register", "test", MUSE_REGISTRATION_FILE=str(secret))
+        self.cli("register", "test", BRIDGE_REGISTRATION_FILE=str(secret))
         path, = self.folder.glob("*.json")
         token = json.loads(path.read_text())["token"]
         with server.lock:
@@ -182,13 +182,13 @@ class WorkspaceTest(unittest.TestCase):
         self.assertFalse(path.exists())
 
     def test_origin_and_tls(self):
-        self.register(error=True, MUSE_MCP_URL=self.url.replace("https:", "http:"))
+        self.register(error=True, BRIDGE_MCP_URL=self.url.replace("https:", "http:"))
         self.register(error=True, SSL_CERT_FILE="/dev/null")
         self.assertFalse(Handler.requests)
         other = self.url.replace("/mcp", "/redirect/mcp")
-        self.register(error=True, MUSE_MCP_URL=other)
+        self.register(error=True, BRIDGE_MCP_URL=other)
         self.assertEqual(Handler.requests, ["/redirect/register"])
-        self.register(error=True, MUSE_MCP_URL=other)
+        self.register(error=True, BRIDGE_MCP_URL=other)
         self.assertEqual(Handler.requests, ["/redirect/register"])
         self.assertFalse(list(self.folder.glob("*.json")))
 
@@ -197,11 +197,11 @@ class WorkspaceTest(unittest.TestCase):
         path, = self.folder.glob("*.json")
         path.rename(path.with_suffix(".pending"))
         self.assertEqual(self.cli("status"), dict(name=expected["name"], state="recovered"))
-        self.cli("call", "list_tasks", error=True, MUSE_MCP_URL=self.url.replace("/mcp", "/other/mcp"))
+        self.cli("call", "list_tasks", error=True, BRIDGE_MCP_URL=self.url.replace("/mcp", "/other/mcp"))
         self.assertEqual(Handler.requests, ["/register"])
 
     def test_uncertain_enrollment(self):
-        settings = dict(error=True, MUSE_MCP_URL=self.url.replace("/mcp", "/unknown/mcp"))
+        settings = dict(error=True, BRIDGE_MCP_URL=self.url.replace("/mcp", "/unknown/mcp"))
         self.register(**settings)
         attempt, = self.folder.glob("*.attempt")
         self.assertNotIn(SECRET, attempt.read_text())

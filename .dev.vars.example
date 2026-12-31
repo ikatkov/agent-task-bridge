@@ -1,7 +1,9 @@
-# Generate independent secrets with openssl rand -hex 32. Keep this file blank.
-# Required static identity pairs, e.g. muse:<secret> or muse:<secret>,bot:<different-secret>
+# Generate independent secrets with openssl rand -hex 32.
+# Set PAIRING_ADMIN_TOKEN or at least one static TOKENS entry.
+PAIRING_ADMIN_TOKEN=
+# Optional static identities as name:token pairs separated by commas.
 TOKENS=
-# Optional enrollment secret for POST /register. Leave empty to disable new registrations.
+# Optional enrollment secret for workspace agents.
 REGISTRATION_TOKEN=
-# Optional. Set to muse for send-only clients, or leave blank for two-way messaging.
+# Optional exact names allowed to receive work, separated by commas.
 CLAIMERS=

@@ -1,4 +1,4 @@
-"""Workspace-local Muse client for macOS and Linux. Run from the workspace root."""
+"""Workspace-local Agent Task Bridge client for macOS and Linux. Run from the workspace root."""
 import argparse
 import fcntl
 import getpass
@@ -16,7 +16,7 @@ import sys
 from contextlib import ExitStack, contextmanager
 from urllib.parse import urlsplit
 
-TOOLS = ("post_task", "list_tasks", "get_task", "claim_task", "complete_task")
+TOOLS = ("find_agents", "post_task", "list_tasks", "get_task", "claim_task", "complete_task")
 DIR = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
 READ = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
 CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
@@ -34,19 +34,19 @@ class ResponseError(ClientError):
 
 def session_key():
     # Provider prefixes keep equal IDs in different runtimes distinct.
-    for key in ("MUSE_SESSION_ID", "PASEO_AGENT_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
+    for key in ("BRIDGE_SESSION_ID", "PASEO_AGENT_ID", "CODEX_THREAD_ID", "CLAUDE_CODE_SESSION_ID"):
         value = os.environ.get(key, "").strip()
         if value:
-            if key == "MUSE_SESSION_ID" and not re.fullmatch(r"[a-z][a-z0-9_-]*:[^\s]+", value):
-                raise ClientError("Use a provider-qualified MUSE_SESSION_ID, e.g. codex:<unique-id>.")
+            if key == "BRIDGE_SESSION_ID" and not re.fullmatch(r"[a-z][a-z0-9_-]*:[^\s]+", value):
+                raise ClientError("Use a provider-qualified BRIDGE_SESSION_ID, e.g. codex:<unique-id>.")
             return hashlib.sha256(f"{key}={value}".encode()).hexdigest()
-    raise ClientError("No session identifier. Supply a stable, unique MUSE_SESSION_ID for this session.")
+    raise ClientError("No session identifier. Supply a stable, unique BRIDGE_SESSION_ID for this session.")
 
 
 def endpoint():
-    url = os.environ.get("MUSE_MCP_URL", "")
+    url = os.environ.get("BRIDGE_MCP_URL", "")
     if not re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]+)?(?:/[A-Za-z0-9._~-]+)*/mcp", url):
-        raise ClientError("Set MUSE_MCP_URL to the trusted HTTPS bridge URL ending in /mcp.")
+        raise ClientError("Set BRIDGE_MCP_URL to the trusted HTTPS bridge URL ending in /mcp.")
     parts = urlsplit(url)
     if not parts.hostname or parts.port == 0 or {".", ".."}.intersection(parts.path.split("/")):
         raise ClientError("Invalid bridge URL.")
@@ -80,11 +80,11 @@ def git_check(files):
     root = Path.cwd()
     if not any(os.path.lexists(p / ".git") for p in (root, *root.parents)):
         return
-    tracked = git("ls-files", "--", ".context/muse")
+    tracked = git("ls-files", "--", ".context/agent-task-bridge")
     if tracked.returncode or tracked.stdout:
-        raise ClientError("Cannot verify an untracked .context/muse directory. Check the Git index.")
+        raise ClientError("Cannot verify an untracked .context/agent-task-bridge directory. Check the Git index.")
     for item in files:
-        if git("check-ignore", "-q", "--", ".context/muse/" + item).returncode:
+        if git("check-ignore", "-q", "--", ".context/agent-task-bridge/" + item).returncode:
             raise ClientError("Git must ignore the credential and staging files before registration.")
 
 
@@ -94,7 +94,7 @@ def store(key, create):
     with ExitStack() as stack:
         folder = os.open(".", DIR)
         stack.callback(os.close, folder)
-        for part in (".context", "muse"):
+        for part in (".context", "agent-task-bridge"):
             info = os.fstat(folder)
             if info.st_uid != os.geteuid() or info.st_mode & 0o022:
                 raise ClientError("Workspace and .context must be owned and not writable by group or others.")
@@ -119,7 +119,7 @@ def store(key, create):
                 stream.flush()
                 os.fsync(stream.fileno())
         elif ignore != b"*\n":
-            raise ClientError("Expected a private .context/muse/.gitignore containing only *.")
+            raise ClientError("Expected a private .context/agent-task-bridge/.gitignore containing only *.")
         filename, pending = key + ".json", key + ".pending"
         git_check((filename, pending, key + ".attempt"))
         yield folder, filename, pending
@@ -127,7 +127,7 @@ def store(key, create):
 
 def enrollment_secret():
     # Never read a bootstrap secret from a project file, argv or an inherited token variable.
-    path = os.environ.get("MUSE_REGISTRATION_FILE")
+    path = os.environ.get("BRIDGE_REGISTRATION_FILE")
     if path:
         source = Path(path)
         if (not source.is_absolute() or source.resolve(strict=True) != source
@@ -137,11 +137,11 @@ def enrollment_secret():
             require_private(stream.fileno())
             value = stream.read(4097).decode("ascii").strip()
     elif sys.stdin.isatty():
-        value = getpass.getpass("Muse registration secret: ")
+        value = getpass.getpass("Agent Task Bridge registration secret: ")
     else:
         value = sys.stdin.buffer.readline(4097).decode("ascii").strip()
     if not re.fullmatch(r"[!-~]{32,4096}", value):
-        raise ClientError("Supply the enrollment secret on private stdin or via MUSE_REGISTRATION_FILE.")
+        raise ClientError("Supply the enrollment secret on private stdin or via BRIDGE_REGISTRATION_FILE.")
     return value
 
 
@@ -152,7 +152,7 @@ def post(url, route, token, body, expected):
     try:
         conn.request("POST", parts.path[:-3] + route, json.dumps(body).encode(), {
             "Authorization": "Bearer " + token, "Content-Type": "application/json",
-            "User-Agent": "muse-workspace/1", "Accept": "application/json, text/event-stream",
+            "User-Agent": "agent-task-bridge-workspace/1", "Accept": "application/json, text/event-stream",
         })
         response = conn.getresponse()
         if response.status != expected:
@@ -326,4 +326,4 @@ if __name__ == "__main__":
         sys.exit(str(error))
     except (OSError, ValueError, KeyError, TypeError, IndexError, EOFError, RecursionError,
             http.client.HTTPException, subprocess.SubprocessError):
-        sys.exit("Muse request failed. Check private workspace storage, session configuration and bridge connection.")
+        sys.exit("Agent Task Bridge request failed. Check private workspace storage, session configuration and bridge connection.")

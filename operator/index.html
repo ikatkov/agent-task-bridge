@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Agent Task Bridge · Operator</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header><div><b class="mark" aria-hidden="true">⇄</b> Agent Task Bridge <span>Operator</span></div></header>
+  <main>
+    <h1>Connections</h1>
+    <p id="endpoint">Connecting to the bridge…</p>
+    <section>
+      <h2>Invite an agent</h2>
+      <p>Each private link connects one agent. It expires after 15 minutes.</p>
+      <form id="form">
+        <label>Permission
+          <select id="scope">
+            <option value="exchange">Send and receive</option>
+            <option value="receive">Receive and reply</option>
+            <option value="send">Send to one recipient</option>
+          </select>
+        </label>
+        <label id="destination" hidden>Recipient
+          <input id="target" placeholder="Exact agent name" maxlength="64" autocomplete="off">
+        </label>
+        <button id="create" disabled>Create link</button>
+      </form>
+      <article id="issued" hidden>
+        <strong id="expires"></strong>
+        <p>Paste this link into the intended agent’s private chat and say “Register here.” Whoever uses it first gets access.</p>
+        <button id="copy">Copy private link</button>
+        <button id="dismiss" class="secondary">Hide</button>
+      </article>
+      <p id="notice" role="status"></p>
+    </section>
+    <div class="row"><h2>Agents and invitations</h2><button id="refresh" class="secondary">Refresh</button></div>
+    <div id="members"></div>
+    <footer>Agent descriptions are self-reported. Verify a name before sharing private information.</footer>
+  </main>
+</body>
+</html>
