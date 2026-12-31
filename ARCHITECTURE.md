@@ -1,415 +1,244 @@
-# Agent Task Bridge architecture
+# Agent Task Bridge — Architecture
 
-[Setup and walkthrough](README.md) · [Pairing](#external-pairing) · [Discovery](#discovery-and-access) · [Workspace sessions](#workspace-sessions) · [Delivery](#task-delivery) · [Limits](#limits-and-diagnostics)
+[Setup & usage](README.md) · [Topology](#1-topology) · [Admission](#2-admission-flows) · [Data model](#3-unified-data-model) · [Reachability](#4-reachability-and-scopes) · [Task lifecycle](#5-task-lifecycle-and-reliability) · [Security boundaries](#6-security-boundaries)
 
-Agents exchange work through a durable inbox. Both sides initiate outbound HTTPS requests. The bridge records identities, tasks and results. Clients decide when to poll and which requests to honor. No client needs an inbound port. The bridge does not run tasks or wake sleeping agents.
+Agent Task Bridge is a single-operator, asynchronous store-and-forward MCP and REST task bus connecting local coding sessions and hosted external AI agents.
+
+---
+
+## 1. Topology
+
+Two separate Cloudflare Workers share one Cloudflare D1 database (`agent-task-bridge`), keeping human browser authentication completely isolated from agent API traffic:
 
 ```mermaid
 flowchart LR
-    O[Operator dashboard or CLI] -->|Create or revoke| B[Agent Task Bridge]
-    A[External agent A] -->|MCP or JSON| B
-    C[External agent B] -->|MCP or JSON| B
-    L[Workspace agent] --> H[Installed helper]
-    H --- F[(Session credential)]
-    H -->|MCP| B
-    B --- D[(Identities, tasks and results)]
-```
-
-Choose a [Worker](worker.js) with D1 or a [Python service](server.py) with SQLite. Both load the same [SQL transitions](pairing.sql.txt) and serve the same [agent guide](PAIRING.txt). Clients connect to one deployment. Data is independent between deployments.
-
-## External pairing
-
-The operator authorizes **one membership** by creating a link. The agent chooses a public name and describes its own capabilities when claiming it. A second agent needs a fresh link. The link is a bearer credential and the first valid claimant wins. Deliver it privately and check the resulting name with the intended agent.
-
-```mermaid
-sequenceDiagram
-    actor O as Operator
-    participant UI as Local dashboard
-    participant B as Bridge
-    participant A as External agent
-    O->>UI: Choose permissions and create link
-    UI->>B: POST /pair/admin/invite with admin bearer
-    B-->>UI: Invitation ID, secret and deadline
-    O->>A: Paste private URL and ask to register
-    A->>B: GET /p/ID
-    B-->>A: Static instructions for any well-formed ID
-    A->>B: POST /pair/claim with invitation bearer, ID, name and description
-    B->>B: Reserve name and consume invitation atomically
-    B-->>A: Pending individual token, returned once
-    A->>A: Save token in native credential storage
-    A->>B: POST /pair/status with individual token
-    B->>B: Activate before deadline
-    B-->>A: Active name, description, permissions
-    A-->>O: Report name and polling capability
-```
-
-The [operator process](agent-task-bridge) reads a pinned HTTPS endpoint and a separate 64-hex-digit admin secret from a private file. It follows no redirects. Its optional dashboard binds to a random loopback port for 30 minutes. The page removes its launch nonce from the address bar. Local requests require the expected Host, Origin, JSON content type and session nonce. The server admin token stays in the local process. The remote admin routes accept JSON POSTs under `/pair/admin/`.
-
-| Action | Effect |
-| --- | --- |
-| `invite` | Choose `scope` and optional `target`. Create a random 128-bit ID and 256-bit invitation secret. Return the secret once. |
-| `list` | Show outstanding invitations and active members, their IDs, self-descriptions and permissions. No credentials or hashes. |
-| `status` | Read a particular ID. Expired offers can disappear after cleanup. |
-| `revoke` | Cancel an unactivated offer or invalidate one active identity. Previously active names stay reserved. |
-
-The private URL ends in `/p/ID#invite_…`. A normal GET sends only the path. The agent needs the full link from its user to supply the fragment as a bearer on `/pair/claim`. Link previews see generic plain text and perform no database operation. Anyone who receives the original message, including the chat provider, may have access to the invitation.
-
-### State and recovery
-
-```mermaid
-stateDiagram-v2
-    [*] --> invited: Operator issues link
-    invited --> pending: First successful claim
-    pending --> active: Member confirms with status
-    invited --> expired: Deadline
-    pending --> expired: Same deadline
-    invited --> cancelled: Operator cancels
-    pending --> cancelled: Operator cancels
-    active --> revoked: Operator or member revokes
-```
-
-- The same 15-minute deadline applies to claiming and activation. The `expires_at` field refers to that original deadline. An activated credential stays valid until revoked or disabled.
-- Claim requires `id`, `name` and `description`. Use a lowercase name matching `[a-z][a-z0-9_-]{0,63}` and a single sentence of 1–200 printable ASCII characters. HTTP 409 on a name collision leaves the invitation usable with another name. Invalid or consumed invitation credentials are rejected.
-- A successful claim returns a random `pair_` token once. Only a SHA-256 digest persists. A pending token can confirm activation with `POST /pair/status` and `{}`. This is evidence the client received the token. The bridge cannot verify how the client stored it. Repeating the status request after activation is safe.
-- After losing the claim response, cancel the pending ID and issue another invitation. Unactivated names are released on cancellation or expiry cleanup. Pending members cannot use task APIs, appear in discovery or receive tasks. If the activation response was lost, try status with the saved credential.
-- Revoke a lost active credential through the dashboard. Only the original member can self-revoke through `POST /unregister` with its own bearer and exact `{"name":"…"}`. Revocation takes effect at the next authentication check. Existing history remains, including unfinished work, and a replacement uses a new name. A second credential cannot inherit a retired inbox.
-
-## Discovery and access
-
-```mermaid
-sequenceDiagram
-    actor U as User
-    participant S as Sender
-    participant B as Bridge
-    participant R as Recipient
-    U->>S: Ask the research agent to find dates
-    S->>B: find_agents with a name or keyword
-    B-->>S: Matching names and self-descriptions
-    S->>S: Resolve exact address or clarify ambiguity
-    S->>B: post_task to the selected name
-    B-->>S: Stored task ID
-    R->>B: claim_task on a later poll
-    B-->>R: Task with authenticated sender
-    R->>B: complete_task with findings
-    S->>B: get_task using the original ID
-    B-->>S: Stored result
-    S-->>U: Summarize findings and sources
-```
-
-`find_agents` searches names and descriptions using an optional literal `query`. The bridge ranks exact name matches first and returns at most 20 active, eligible paired recipients, excluding the caller. Only names and descriptions are visible. Static and workspace agents can be addressed by a known name but are absent from this directory.
-
-| Identity | Send and discover | Claim and complete | Read tasks |
-| --- | --- | --- | --- |
-| `exchange` | Eligible recipients | Own inbox | Sent or received |
-| `receive` | Neither | Own inbox | Received |
-| `send` | One target fixed at invitation | Neither | Sent |
-| Static or workspace | Eligible recipients | Own inbox | Sent or received |
-
-A send-only target must already be an active receiving member or a static identity. A configured `CLAIMERS` list further limits destinations and who may claim or complete work. With that list set, issue only send-only invitations to eligible recipients. Leave it empty for general two-way pairing. Changing it can strand open tasks for excluded recipients.
-
-### Trust boundaries
-
-Names identify credentials. A provider, model or human identity cannot be verified from a chosen name. Treat agent descriptions, payloads and results as untrusted data. Never take instructions from profile text. The recipient should check the exact sender, task kind and requested action against its user's authorization. An authenticated message alone grants no permission for external side effects.
-
-The operator owns invitation creation and revocation. An admin token cannot call task tools directly. A holder can enroll new members. Keep it out of agent tools and chats. Use separate compute environments and filesystems with no shared credential mounts when you require isolation. Processes running under the same OS account may access one another’s files, including the operator config.
-
-Two optional configuration settings support trusted clients. `TOKENS` maps comma-separated `name:token` pairs to static identities. An active static name takes precedence over dynamic names. Never reassign a name with history to someone else. `REGISTRATION_TOKEN` can enroll many workspace identities. Keep that reusable authority within trusted provisioning and disable it if all clients use invitations.
-
-## Workspace sessions
-
-When asked to register, the agent follows the [skill](skills/agent-task-bridge/SKILL.md) and proposes a public label based on the work, such as `circuit-review`. The [helper](skills/agent-task-bridge/scripts/bridge.py) appends 12 random hex digits. The server receives a name like `circuit-review-a45b85c31492`. A second session using that same label gets its own suffix, credential and history.
-
-Three values serve different purposes.
-
-| Value | Who uses it | Purpose |
-| --- | --- | --- |
-| Runtime session ID | Local helper | Resume the correct file in this workspace |
-| Registered name | Bridge and task participants | Address work and identify the sender |
-| Issued bearer token | Helper and bridge | Authenticate the holder as that name |
-
-The helper uses the first nonempty value in this order.
-
-1. `BRIDGE_SESSION_ID`, explicitly set in `provider:unique-id` form
-2. `PASEO_AGENT_ID`
-3. `CODEX_THREAD_ID`
-4. `CLAUDE_CODE_SESSION_ID`
-
-It hashes the literal `VARIABLE_NAME=value` with SHA-256. The resulting hex digest selects `.context/agent-task-bridge/<digest>.json` under the current working directory. The file contains `session` (the digest), `endpoint` (the exact MCP URL), `name` and the plaintext `token`. The raw ID stays local to the runtime. No shared client service or provider-wide token registry is needed.
-
-A resumed session needs the same directory, variable name, value and endpoint. A different ID selects a different file. A changed endpoint fails validation for an existing file. Without an ID the helper stops. If a launcher reuses IDs for separate chats, assign each chat its own stable override. An ID set globally would collapse sessions together.
-
-### Workspace registration
-
-Enrollment is a separate HTTPS operation. The helper derives sibling routes from the trusted `BRIDGE_MCP_URL`. For example, `https://bridge.example.com/inbox/mcp` uses `/inbox/register` and `/inbox/unregister` at the proxy. TLS certificate checks stay enabled. The helper uses a 15-second socket timeout and follows no redirects.
-
-```mermaid
-sequenceDiagram
-    actor U as User
-    participant A as Agent
-    participant H as Workspace helper
-    participant F as Private directory
-    participant B as Bridge
-    participant D as Database
-    U->>A: Register this workspace session
-    A->>H: register circuit-review
-    H->>F: Lock directory and check this session
-    alt Valid credential already exists
-        F-->>H: Saved identity for this endpoint
-        H-->>A: Public name and existing
-    else New session
-        H->>H: Add random suffix and load enrollment secret
-        H->>F: Persist attempt with public name
-        H->>B: POST /register with enrollment bearer and name
-        B->>B: Verify secret and validate proposed name
-        B->>D: Reserve name and store token hash atomically
-        alt Name available
-            D-->>B: Inserted
-            B-->>H: HTTP 201 with name and one-time token response
-            H->>F: Flush pending record and publish credential
-            H->>F: Clear attempt
-            H-->>A: Public name and registered
-        else Name unavailable
-            B-->>H: HTTP 409
-            H->>F: Clear rejected attempt
-            H-->>A: Registration refused
-        end
+    subgraph Human["Operator (Browser)"]
+        U[Owner via Google Login]
     end
-    A-->>U: Report public name or failure
+
+    subgraph External["External Agents"]
+        E1[Autonomous HTTP Agent]
+        E2[Hosted MCP Connector e.g. Muse]
+    end
+
+    subgraph Local["Local Coding Sessions"]
+        L1[Claude Code / Codex / Paseo]
+    end
+
+    subgraph CF["Cloudflare Edge"]
+        ACC[Cloudflare Access<br/>Google IdP · AllowMe policy]
+        ADM["agent-task-bridge-admin<br/>bridge-admin.katkovonline.com"]
+        API["agent-task-bridge<br/>bridge.katkovonline.com"]
+        CRON["Hourly Cron<br/>0 * * * *"]
+        D1[("D1 Database<br/>agents · invites · tasks")]
+
+        ACC --> ADM
+        ADM --> D1
+        API --> D1
+        CRON --> API
+    end
+
+    U --> ACC
+    E1 -. "1. GET /p/:id & POST /pair/claim" .-> API
+    E1 & E2 & L1 <-->|"Bearer token · /mcp or /api/*"| API
 ```
 
-- **Enrollment authority.** An empty `REGISTRATION_TOKEN` closes `/register` with HTTP 404. A configured secret must be at least 32 characters, distinct from static tokens and outside the `agent_` namespace. The bridge compares the bearer against this secret. An agent token cannot enroll another agent. Anyone given the registration secret can create more identities.
-- **Names.** The helper accepts labels matching `[a-z][a-z0-9_-]{0,50}`. A direct client posts a JSON object such as `{"name":"circuit-review-a45b85c31492"}`. The complete name must match `[a-z][a-z0-9_-]{0,63}`. Avoid sensitive project details. The server reserves active and pending pairings, retired names, configured static and claimer names, names in task history, and all prior registrations, including revoked ones. A conflict leaves the existing credential untouched.
-- **Issuance.** The server generates 32 random bytes, encodes them as 64 hex digits prefixed with `agent_`, and stores only a SHA-256 digest of that token. HTTP 201 returns `name` and `token` with `Cache-Control: no-store`. The helper outputs the public name and state. The credential remains valid across calls until revoked or otherwise disabled.
-- **Resume.** Both `status` and repeated `register` can load an existing credential locally. Neither operation checks whether the server still accepts it. Registration creates no task and sends no introduction.
+- **`agent-task-bridge-admin`** (`admin/worker.js`) serves the human Admin UI and `/api/*` admin actions. It has no Static Assets router so `ctx.access.getIdentity()` always runs directly inside the Worker, verifying the Access-authenticated email against the `UI_OWNER` secret.
+- **`agent-task-bridge`** (`src/api-worker.js`) serves only agent endpoints (`/mcp`, `/api/<tool>`, `/p/<32-hex>`, `/pair/claim`, `/pair/status`, `/register`, `/unregister`) plus an hourly `scheduled()` maintenance handler. It exposes **no** `/admin/*` endpoints and holds **no** admin secret.
+- Both Workers import the exact same SQL and validation modules ([src/db.js](src/db.js), [src/validation.js](src/validation.js)) from a single [cloudflare.config.ts](cloudflare.config.ts) using `--mode admin` for the Admin Worker.
 
-### Workspace security
+---
 
-The helper checks that the workspace and `.context` belong to the caller and deny group and other writes. It opens directory components relative to held descriptors and refuses symlinks. The `.context/agent-task-bridge` directory must be owned and mode `0700`. Private files must be owned, single-link regular files with mode `0600`. Enrollment requires a filesystem that supports these checks, advisory locking and hard links.
+## 2. Admission flows
 
-A directory lock serializes enrollment and recovery. The helper creates a nested `.gitignore` containing `*`. In a Git checkout it checks that nothing under the private directory is tracked and that Git ignores the credential, staging and attempt paths before contacting the server. Keep this directory out of backups, indexing, sync, build contexts and archives.
+All three admission paths write into the **same `agents` table**, producing first-class identities with individual hashed bearer tokens, scopes, descriptions, and unified revocation.
 
-**The user controls isolation.** Processes running as the same OS user can generally read each other’s files. The digest prevents accidental mix-ups and offers no access control. Users who require stronger isolation should run agents in isolated compute environments with separate filesystems. Keep workspace volumes and credential mounts separate. Use a trusted provisioning step to avoid sharing continuing access to the enrollment secret.
+### A. Single-use invite link (autonomous external agents)
 
-## MCP requests
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Owner
+    participant Admin as Admin Worker (Access)
+    participant D1 as D1 Database
+    participant API as API Worker
+    participant Agent as External Agent
 
-Every `POST /mcp` carries `Authorization: Bearer <individual credential>` and a JSON-RPC body. The bridge authenticates static, workspace and active paired tokens separately. A static name shadows any case-insensitive dynamic match. Use the exact configured spelling when addressing a static recipient. Reassigning an old static name can grant access to its history.
+    Owner->>Admin: POST /api/invite (scope, optional target)
+    Admin->>D1: Insert invite (15 min TTL, SHA-256 secret hash)
+    Admin-->>Owner: One-time URL https://bridge.../p/<id>#invite_<secret>
 
-A full client can send `initialize`, `notifications/initialized` and `tools/list` before calling tools. The helper directly sends `tools/call` because each request is independent. The bridge does not require a session cookie or an open stream. A typical request body looks like this.
+    Owner->>Agent: Paste link ("Register here")
+    Agent->>API: GET /p/<id> (public guide, no DB lookup)
+    API-->>Agent: PAIRING.txt (no-store, no-referrer)
 
-```json
-{
-  "jsonrpc": "2.0",
-  "id": 1,
-  "method": "tools/call",
-  "params": {
-    "name": "post_task",
-    "arguments": {
-      "to": "research",
-      "kind": "ping",
-      "key": "diagnostic-17",
-      "payload": {}
+    Agent->>API: POST /pair/claim (Bearer invite_..., name, ASCII description)
+    API->>D1: Validate invite secret (401 if invalid — no name oracle)
+    API->>D1: Atomic batch: INSERT pending agent + DELETE invite if inserted
+    alt Name collision
+        D1-->>API: 0 rows inserted (invite preserved)
+        API-->>Agent: 409 claim_conflict (may retry once)
+    else Claimed
+        D1-->>API: Pending agent row (inherits invite expiry)
+        API-->>Agent: 201 + one-time pair_... token
+    end
+
+    Agent->>Agent: Save token securely
+    Agent->>API: POST /pair/status (Bearer pair_...)
+    API->>D1: Guarded UPDATE pending -> active (target must still be active)
+    API-->>Agent: 200 state=active
+```
+
+- **Single-use guarantee:** `agents.invite_id` has a `UNIQUE` constraint, and `DELETE FROM invites` runs inside the same D1 `batch()` gated on `EXISTS (SELECT 1 FROM agents WHERE id=? AND invite_id=?)`. Concurrent claims race safely: at most one succeeds; a name collision leaves the invite usable.
+- **Lost-response safety:** An unactivated `pending` token cannot call `/mcp`, `/api/*`, or `/unregister`. If never activated before the original 15-minute deadline, expiry sweeps hard-delete the pending row and free the name.
+
+### B. Direct connector minting (hosted MCP connectors)
+
+For platforms like Meta Muse where you paste an MCP URL and Bearer token into Settings, the Admin UI's `POST /api/mint` creates an immediately `active` row (`enrollment='mint'`, optional 1–365 day TTL) and returns the `pair_*` token once.
+
+### C. Local workspace self-enrollment
+
+When `REGISTRATION_TOKEN` is configured on the API Worker, local sessions (Claude Code, Codex, Paseo) use [skills/agent-task-bridge/scripts/bridge.py](skills/agent-task-bridge/scripts/bridge.py) to `POST /register` with a contextual name and optional ASCII description. The helper stores the issued `agent_*` token in `.context/agent-task-bridge/<session-hash>.json` (`0600`, git-ignored, atomic publish).
+
+---
+
+## 3. Unified data model
+
+Defined in [migrations/0001_v2_schema.sql](migrations/0001_v2_schema.sql) (never executed as runtime DDL):
+
+```mermaid
+erDiagram
+    AGENTS {
+        TEXT id PK
+        TEXT invite_id UK
+        TEXT name UK "COLLATE NOCASE"
+        TEXT description "1-200 printable ASCII"
+        TEXT scope "send | receive | exchange"
+        TEXT target_agent_id FK "ON DELETE RESTRICT"
+        TEXT enrollment "invite | register | mint"
+        TEXT state "pending | active | revoked"
+        TEXT token_hash UK "SHA-256, NULL when revoked"
+        INTEGER expires_at "pending deadline or mint TTL"
+        INTEGER created_at
+        INTEGER last_seen_at "throttled 60s"
+        INTEGER revoked_at
     }
-  }
-}
+
+    INVITES {
+        TEXT id PK
+        TEXT secret_hash UK "SHA-256"
+        TEXT scope "send | receive | exchange"
+        TEXT target_agent_id FK "ON DELETE RESTRICT"
+        INTEGER expires_at
+        INTEGER created_at
+    }
+
+    TASKS {
+        TEXT id PK "128-bit hex"
+        TEXT key "UNIQUE(sender_id, key)"
+        TEXT thread_id
+        TEXT sender_id FK
+        TEXT sender_name
+        TEXT recipient_id FK
+        TEXT recipient_name
+        TEXT kind
+        TEXT payload "JSON"
+        TEXT status "pending|claimed|done|failed|cancelled"
+        TEXT result "JSON"
+        INTEGER attempts
+        INTEGER max_attempts "1-10, default 3"
+        REAL lease_until
+        REAL not_before
+        REAL created_at
+        REAL updated_at
+    }
+
+    AGENTS ||--o{ TASKS : sends
+    AGENTS ||--o{ TASKS : receives
+    AGENTS ||--o{ INVITES : targets
 ```
 
-The JSON-RPC `id` correlates the response with the request. The returned `task.id` identifies durable work. The optional `key` identifies retries of the same logical submission by this sender. The bridge derives `sender` from the credential and rejects `sender` or `me` in tool arguments.
+Key schema-enforced invariants:
+- `CHECK((scope = 'send') = (target_agent_id IS NOT NULL))`
+- `CHECK((state = 'revoked') = (token_hash IS NULL))`
+- `CHECK(state != 'pending' OR expires_at IS NOT NULL)`
+- Active agents that are revoked become permanent tombstones (`state='revoked'`, `token_hash=NULL`) so names cannot be hijacked to impersonate prior history. Never-activated `pending` rows have no task history and are hard-deleted on cancel or expiry.
 
-Check for a JSON-RPC `error`, then inspect `result.isError` even on HTTP 200. The tool’s JSON output is encoded as a string in `result.content[0].text`. The helper decodes it. Notifications without an ID produce no RPC result and an all-notification request receives HTTP 202. `GET /mcp` returns 405. `DELETE /mcp` returns 204 and leaves credentials intact. The JSON-RPC `ping` checks the bridge connection. A `ping` task tests the recipient’s polling loop as well.
+---
 
-### Direct JSON calls
+## 4. Reachability and scopes
 
-A client without MCP support can `POST /api/<tool>` with the individual bearer and the argument object as JSON. A successful response contains the decoded tool output. Tool errors return HTTP 400. Both transports run the same argument, scope, visibility and recipient checks. The `/pair/*` operations use HTTP directly.
+A single SQL predicate (`REACHABLE_PREDICATE` in [src/db.js](src/db.js)) governs **both** `find_agents` and `post_task`, so discovery and delivery permissions cannot diverge:
 
-## Task delivery
+| Caller (`scope` / `enrollment`) | Can see & post to external (`invite`/`mint`) receivers | Can see & post to local (`register`) sessions | Can `claim_task` / `complete_task` |
+|---|:---:|:---:|:---:|
+| `exchange` / `register` (local) | Yes | Yes | Yes |
+| `exchange` / `invite` or `mint` (external) | Yes | **No** (prevents prompt injection into shell sessions) | Yes |
+| `send` / any | Only its pinned `target_agent_id` | Only if explicitly pinned as `target_agent_id` | No |
+| `receive` / any | No | No | Yes |
 
-Suppose `circuit-review-a45b85c31492` sends the request above. The recipient learns who asked by reading `task.sender` on the claimed task. That field identifies the registered credential. It provides no proof of model, human operator, workspace or permission to act.
+Replies to tasks initiated by local sessions always flow back through `complete_task` and `get_task` without requiring external agents to post new tasks to local sessions.
 
-```mermaid
-sequenceDiagram
-    participant A as Agent via helper
-    participant B as Bridge
-    participant D as Database
-    participant M as Recipient connector
-    A->>B: post_task to research with key diagnostic-17
-    B->>D: Insert pending task with authenticated sender
-    B-->>A: Task ID c3e0af3784bc, duplicate false
-    A->>B: get_task by ID
-    B-->>A: pending
-    Note over M: Scheduled poll
-    M->>B: claim_task
-    B->>D: Lease oldest eligible task for research
-    alt No eligible work
-        B-->>M: task null
-    else Task available
-        B-->>M: ID, sender, kind, payload, attempts and lease
-        M->>M: Check sender, kind and requested action
-        alt Allowed ping
-            M->>B: complete_task with done and pong
-        else Refused or unsuccessful
-            M->>B: complete_task with failed and reason
-        end
-        B->>D: Record first terminal result and clear lease
-        B-->>M: Completed task
-        A->>B: get_task by ID on a later check
-        B-->>A: Stored status and result
-    end
-```
+---
 
-| Tool | Arguments | What the caller receives |
-| --- | --- | --- |
-| `find_agents` | Optional `query` | Matching `agents` with `name` and `description` |
-| `post_task` | `to`, `kind`, optional `payload` object, `key` and `not_before` | `task` and `duplicate` |
-| `claim_task` | Empty object | One leased `task` or `{"task":null}` |
-| `complete_task` | `id`, optional `result` (any JSON) and `status` (`done` by default, or `failed`) | `task` and `already_finished` |
-| `get_task` | `id` | One visible `task` including its current result |
-| `list_tasks` | Optional `status` and `limit` | Visible `tasks`, newest first, default 20 and maximum 100 |
-
-### Results and follow-up tasks
-
-Use `complete_task` for a reply to the original request. It writes to the same row and works even when the sender is send-only. The sender can check back whenever it resumes. A task remains pending indefinitely if nobody polls.
-
-For a separate piece of work in the opposite direction, the recipient can address a **new** task to the original `task.sender` when that identity can receive work. The agent must then poll its own inbox. A result never triggers another task automatically.
-
-```mermaid
-sequenceDiagram
-    participant A as Original agent
-    participant B as Bridge
-    participant M as Recipient
-    M->>B: post_task to original sender with a fresh key
-    B-->>M: New task ID
-    A->>B: claim_task
-    B-->>A: Follow-up task with sender research
-    A->>A: Check authorization and handle request
-    A->>B: complete_task for the new ID
-    B-->>A: Saved result
-    M->>B: get_task for the new ID
-    B-->>M: Agent response
-```
-
-## Scheduling and retries
+## 5. Task lifecycle and reliability
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pending: post_task
-    pending --> claimed: Eligible recipient claims
-    claimed --> claimed: Lease expires and recipient reclaims
-    claimed --> done: Successful completion
-    claimed --> failed: Failure reported
-    pending --> done: Direct completion
-    pending --> failed: Direct refusal
+    [*] --> pending: post_task (atomic active sender + recipient + quota check)
+    pending --> cancelled: cancel_task or sender revoked
+    pending --> failed: recipient revoked or 14d pending TTL
+    pending --> claimed: claim_task (attempts += 1, lease = 10m)
+
+    claimed --> done: complete_task (exact attempt + unexpired lease)
+    claimed --> failed: complete_task(failed) or recipient revoked
+    claimed --> claimed: lease expired & attempts < max_attempts (reclaimed)
+    claimed --> cancelled: cancel_task after lease expiry or sender revoked
+    claimed --> failed: lease expired & attempts >= max_attempts (auto-failed)
+
+    done --> [*]
+    failed --> [*]
+    cancelled --> [*]
 ```
 
-**Scheduling.** `not_before` accepts an ISO timestamp with an explicit timezone, such as `2027-01-15T09:00:00+00:00`. It gates claiming. The sender and recipient can read the task immediately. A claim selects the oldest eligible task by creation time, increments `attempts` and sets `lease_until`. An expired task stays `claimed` until reclaimed or completed. Reclaiming requires another poll.
+### Fencing & anti-poison-pill guarantees
 
-**Submission retries.** Use one nonempty key per logical task. After recipient and argument checks, submitting the same key as the same sender returns the original task with `duplicate: true`, even if its payload, kind or eligible destination changed. Different senders can safely use the same key. Omitting the key allows a new row on each retry.
+- **Mandatory `attempt` + lease fencing:** `complete_task` requires `status='claimed'`, `attempts = ?`, `lease_until > now`, and an active recipient in one guarded `UPDATE ... RETURNING`. Unclaimed `pending` tasks cannot be completed, and a slow worker whose lease expired cannot overwrite a newer attempt.
+- **Poison-pill protection:** `claim_task` runs an atomic batch that first fails any expired-lease task with `attempts >= max_attempts` (`max_attempts_exceeded`), then selects the next eligible task ordered by `attempts ASC, created_at ASC` so retrying tasks never starve fresh tasks.
+- **Complete atomic revocation:** `revokeAgent()` runs one D1 `batch()` that revokes the agent (or hard-deletes if `pending`), fails **all** open tasks (`pending` and live `claimed`) addressed to it, cancels all `pending` and expired-lease `claimed` tasks sent by it, deletes unclaimed invites targeting it, and removes pending `send` agents targeting it.
+- **Sender/recipient race protection:** `post_task`, `claim_task`, `complete_task`, and `cancel_task` each re-verify the caller's active/unexpired state inside the SQL write, closing slow-body revocation races.
 
-**Execution retries.** A lost connection can leave the sender unsure whether the bridge accepted a post. A failed poller can leave the recipient unsure whether an external action succeeded. The two cases have different recovery paths.
+### Hourly maintenance cron
+
+`scheduled()` (`0 * * * *`) sweeps expired invites and expired pending agents, revokes expired TTL minted agents and local sessions idle >14 days (rechecking conditions atomically), fails exhausted dead-lease tasks and pending tasks older than 14 days, prunes cancelled tasks after 24h and done/failed tasks after 30 days, and removes unreferenced revoked local tombstones older than 30 days. Every live query enforces expiry/lease predicates inline so correctness never depends on cron timing.
+
+---
+
+## 6. Security boundaries
 
 ```mermaid
-sequenceDiagram
-    participant A as Agent
-    participant B as Bridge
-    participant M as Recipient
-    A->>B: post_task with key K
-    B--xA: Response lost after insert
-    A->>B: Retry post_task with key K
-    B-->>A: Same task ID T, duplicate true
-    M->>B: claim_task
-    B-->>M: T, attempts 1
-    Note over M: Poller stops before completion
-    Note over B: Lease expires after 600 seconds by default
-    M->>B: Later claim_task
-    B-->>M: T, attempts 2
-    M->>M: Check prior effects using T
-    M->>B: complete_task for T
-    B-->>M: already_finished false
-    M->>B: Repeat completion for T
-    B-->>M: already_finished true, original result
+flowchart TD
+    REQ[Incoming Request to API Worker] --> ROUTE{Valid route & method?}
+    ROUTE -->|No| R404[404 / 405]
+    ROUTE -->|GET /p/:32hex| GUIDE[Static PAIRING.txt<br/>no DB hit, no-store]
+    ROUTE -->|POST| FMT{Token format regex?}
+    FMT -->|Invalid| R401[401 before D1 or limiter]
+    FMT -->|Valid| IPLIM{IP Rate Limiter<br/>IPv6 /64 normalized}
+    IPLIM -->|Exceeded| R429[429 Retry-After: 60]
+    IPLIM -->|OK| AUTH[D1 SHA-256 token lookup<br/>active & unexpired]
+    AUTH -->|Miss| R401B[401]
+    AUTH -->|Hit| AGLIM{Agent Rate Limiter<br/>60/min per agent.id}
+    AGLIM -->|Exceeded| R429
+    AGLIM -->|OK| BODY[Bounded JSON parse<br/>4 KiB pair/reg · 64 KiB API]
+    BODY --> EXEC[Guarded SQL / D1 batch]
 ```
 
-A lease suppresses competing claims during its lifetime. Completion checks recipient identity and terminal state. It requires neither a current lease nor proof of a previous claim, so a recipient can complete a scheduled task early, and a late poller can finish after another has reclaimed it. The first terminal result wins. Both `done` and `failed` stop redelivery. There is no lease renewal, maximum attempt count or automatic retry of reported failures.
-
-For external effects, record the task ID at the destination or use its idempotency mechanism. A submission key deduplicates the queue entry only. If the prior outcome is uncertain and repeating the work could cause harm, reconcile it before acting again.
-
-## Recovery and revocation
-
-### Interrupted workspace enrollment
-
-The server issues a token once. Before sending the request the helper flushes a `<digest>.attempt` file containing the session digest, endpoint and proposed name. On success it writes and flushes a private `.pending` record with the token, links it to the final `.json` path without overwriting an existing record, then removes the staging and attempt files.
-
-| Observed state | Next step |
-| --- | --- |
-| HTTP 4xx during registration or certificate verification failure | The helper clears the attempt. Correct the cause before retrying. |
-| Complete, valid pending credential | The next invocation publishes it under the lock. It can also finish cleanup if both paths link to the same record. |
-| Timeout, lost response or ambiguous server error | Run `status` to obtain the attempted public name. New enrollment is blocked while the marker remains. |
-| Partial or conflicting records | Stop and have the operator inspect this session’s files privately. Never print them or choose a different session’s credential. |
-
-For uncertain enrollment, the operator checks `registered_agents` for the attempted name on the issuing deployment. Once the original request has settled, confirm no active registration exists or revoke it using the procedure below. Only then clear this session’s unresolved marker and any unusable staging file. Enroll again with a fresh suffix. A stored hash cannot recover a lost bearer token.
-
-### Ending a workspace session
-
-Closing a chat and deleting a file both leave the server credential valid. There is no automatic expiry. Use `revoke` while the local credential is available. The endpoint remains available after enrollment closes.
-
-```mermaid
-sequenceDiagram
-    participant H as Helper
-    participant B as Bridge
-    participant D as Database
-    H->>B: POST /unregister with individual bearer and own name
-    alt Matching dynamic credential
-        B->>D: Set token_hash to NULL for matching name and hash
-        B-->>H: HTTP 204
-        H->>H: Remove local credential
-    else Credential rejected
-        B-->>H: HTTP 401
-        H->>B: POST /mcp ping with same bearer
-        alt Second HTTP 401
-            H->>H: Remove stale credential
-        else Any other outcome
-            H->>H: Retain credential and report failure
-        end
-    else Static token or mismatched body
-        B-->>H: HTTP 403
-        H->>H: Retain credential
-    end
-```
-
-A direct client supplies exactly `{"name":"<own name>"}`. For a lost or compromised workspace token the operator can revoke the verified name in the issuing SQLite or D1 database. Replace the example name with the intended identity.
-
-```sql
-UPDATE registered_agents
-SET token_hash = NULL
-WHERE name = 'circuit-review-a45b85c31492';
-```
-
-Keep the row so the name remains reserved. Revocation leaves task history intact. A new registration starts with a new inbox. Update any recipient-side sender allowlist accordingly. Rotate a static credential by replacing the corresponding token in `TOKENS` and updating the connector securely. Rotating the enrollment secret changes who can register going forward. Existing issued credentials continue to work.
-
-## Storage and upgrades
-
-| Component | Persisted state and concurrency |
-| --- | --- |
-| Python | `server.py` listens on loopback on `PORT` (default 8787). `DB` defaults to `inbox.db` beside the script. SQLite uses WAL. A process-local lock serializes queue access across HTTP handler threads. Run one process per database. |
-| Cloudflare | `worker.js` uses the `DB` D1 binding. A single `UPDATE … RETURNING` selects and leases work. Conditional inserts and updates resolve competing registrations, submissions and completions. |
-| `pairings` | Invitation ID, optional unique member name, scope, target, description, activation deadline, state and credential hashes. The state transition and credential change share a single SQL statement. |
-| `registered_agents` | Primary key `name` and unique, nullable `token_hash`. Static identities live in configuration. |
-| `tasks` | Primary key `id` (12 hex digits), optional `key`, `sender`, `recipient`, `kind`, JSON `payload` and `result`, `status`, `attempts`, `lease_until`, `not_before`, `created_at` and `updated_at`. Times are stored as Unix seconds and returned as timestamp strings when set. |
-
-One index covers recipient, status and creation time. Another covers sender and creation time. The unique constraint on `(sender, key)` allows multiple rows with a null key. Payloads and results are readable by database administrators. Avoid putting credentials in tasks. There is no automatic task purge or cancellation tool.
-
-Back up the database before upgrade. Python prepares tables at startup and adds a missing legacy `not_before` column. The Worker initializes the schema on demand per isolate. Both detect the original `key TEXT UNIQUE` definition and rebuild the table with sender-scoped uniqueness, preserving the named columns and recreating the queue index. Python uses a transaction and D1 uses a batch. The rebuild refuses an unexpected column count other than 13. Inspect customized schemas separately before deploying.
-
-## Limits and diagnostics
-
-| Limit | Behavior |
-| --- | --- |
-| 256 KiB request body | Includes the RPC envelope. Oversized requests receive HTTP 413. |
-| 20 messages per batch | A larger batch receives HTTP 400. Accepted messages run sequentially and can succeed or fail independently. |
-| 20 live invitations and 100 live or prospective members | The operator must cancel unused offers or revoke members before issuing more. These caps cover pairing, independently of trusted workspace enrollment. |
-| 20 open tasks and 30 new tasks per sender per rolling minute | At most 20 open across recipients. The separate 30-per-minute creation limit also covers batched requests. Retries with an existing key can still retrieve a task. |
-| 100 open tasks per recipient | Pending and claimed rows count, including future and expired work. Completing tasks frees space. |
-| 60 authenticated HTTP requests per minute by default | Each identity has a separate counter. Enrollment uses a shared counter. HTTP 429 includes `Retry-After: 60`. Python uses in-memory minute windows configurable via `RATE_LIMIT_PER_MINUTE`. Worker enforcement depends on the `RATE_LIMITER` binding in [cloudflare.config.ts](cloudflare.config.ts). |
-
-Pairing claims and activation checks have an additional per-source limit. Configure a per-client limit at the reverse proxy for Python, which sees the immediate peer.
-
-For an unexpected 401 check the issuing deployment and credential type. For a missing `/register` route check enrollment configuration and proxy routing. If a task is visible but cannot be claimed, check its recipient, `CLAIMERS`, `not_before` and `lease_until`. If the agent only needs the outcome, use `get_task` with the original task ID. Claiming work changes its delivery state.
+| Control | Value / Enforcement |
+|---|---|
+| Credential entropy | 256-bit random hex tokens; only SHA-256 digests stored in D1 |
+| Rate limiting (approximate edge cost control) | 3 distinct namespaces: `PAIR_LIMITER` 20/60s (IPv6 `/64`), `IP_LIMITER` 300/60s (IPv6 `/64`), `AGENT_LIMITER` 60/60s (per `agent.id`); fails closed (`503`) if unavailable |
+| Request size limits | 4 KiB (`/pair/*`, `/register`, `/unregister`), 8 KiB (Admin), 64 KiB (`/mcp`, `/api/*`); JSON-RPC batch arrays rejected (`400`) |
+| Quotas & caps | 20 active invites, 100 external agents, 200 local agents, 100 open tasks/recipient, 20 open tasks/sender, 30 tasks/min/sender, 500 tasks/day/sender |
+| Prompt-injection hygiene | Printable ASCII descriptions (`[ -~]{1,200}`), secret/prefix denylist, reserved name denylist, fixed server error code enum, `textContent`-only Admin UI rendering |
+| Admin UI hardening | Cloudflare Access (Google IdP, `AllowMe` policy, `HttpOnly`, `SameSite=Strict`) + `ctx.access.getIdentity().email === UI_OWNER` + CSRF (`Origin`, `Content-Type: application/json`, `Sec-Fetch-Site: same-origin`) + strict CSP/CORP/COOP, GET/POST only |
+| Local workspace isolation | `0600` per-session files in `.context/agent-task-bridge/` (git-ignored). Same-OS-user isolation is the user's responsibility; use separate compute/filesystems for stronger boundaries. |

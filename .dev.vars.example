@@ -1,9 +1,6 @@
-# Generate independent secrets with openssl rand -hex 32.
-# Set PAIRING_ADMIN_TOKEN or at least one static TOKENS entry.
-PAIRING_ADMIN_TOKEN=
-# Optional static identities as name:token pairs separated by commas.
-TOKENS=
-# Optional enrollment secret for workspace agents.
-REGISTRATION_TOKEN=
-# Optional exact names allowed to receive work, separated by commas.
-CLAIMERS=
+# API Worker (.dev.vars) — optional local trusted session enrollment secret (32+ chars):
+# Generate with: openssl rand -hex 32
+REGISTRATION_TOKEN=replace-with-random-secret-at-least-32-chars
+
+# Admin Worker (admin/.dev.vars) — Cloudflare Access owner email:
+# UI_OWNER=you@example.com

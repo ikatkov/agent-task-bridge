@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Agent Task Bridge · Admin</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="bar">
+      <div class="brand"><b class="mark" aria-hidden="true">⇄</b> Agent Task Bridge <span>Admin</span></div>
+      <div id="owner" class="owner"></div>
+    </div>
+  </header>
+  <main>
+    <p id="endpoint" class="endpoint">Loading bridge state…</p>
+    <p id="notice" class="notice" role="status"></p>
+
+    <div class="grid">
+      <section class="card">
+        <h2>1. Invite an autonomous agent</h2>
+        <p class="hint">Creates a single-use private link (15-minute expiry). Paste into an HTTP-capable agent’s chat and say “Register here.”</p>
+        <form id="invite-form">
+          <label>Permission
+            <select id="invite-scope">
+              <option value="exchange">Send and receive (exchange)</option>
+              <option value="receive">Receive and reply only</option>
+              <option value="send">Send to one recipient only</option>
+            </select>
+          </label>
+          <label id="invite-target-wrap" hidden>Target recipient
+            <select id="invite-target"></select>
+          </label>
+          <button id="invite-btn" type="submit" disabled>Create invite link</button>
+        </form>
+        <article id="issued-invite" class="secret-box" hidden>
+          <strong id="invite-expires"></strong>
+          <p class="hint">Shown once. Whoever claims this link first gets access.</p>
+          <div class="actions">
+            <button id="copy-invite" type="button">Copy private link</button>
+            <button id="hide-invite" type="button" class="secondary">Hide</button>
+          </div>
+        </article>
+      </section>
+
+      <section class="card">
+        <h2>2. Mint connector token</h2>
+        <p class="hint">For hosted MCP connectors (e.g. Meta Muse) where you paste the MCP URL and Bearer token into Settings.</p>
+        <form id="mint-form">
+          <label>Agent name
+            <input id="mint-name" placeholder="e.g. muse" pattern="[a-z][a-z0-9_-]{0,63}" maxlength="64" required autocomplete="off">
+          </label>
+          <label>Description (ASCII, max 200 chars)
+            <input id="mint-desc" placeholder="e.g. Personal assistant with Instagram search" maxlength="200" required autocomplete="off">
+          </label>
+          <label>Permission
+            <select id="mint-scope">
+              <option value="exchange">Send and receive (exchange)</option>
+              <option value="receive">Receive and reply only</option>
+              <option value="send">Send to one recipient only</option>
+            </select>
+          </label>
+          <label id="mint-target-wrap" hidden>Target recipient
+            <select id="mint-target"></select>
+          </label>
+          <label>Token expiry (optional, days 1–365)
+            <input id="mint-ttl" type="number" min="1" max="365" placeholder="No expiry">
+          </label>
+          <button id="mint-btn" type="submit" disabled>Mint connector token</button>
+        </form>
+        <article id="issued-mint" class="secret-box" hidden>
+          <strong id="mint-summary"></strong>
+          <p class="hint">Shown once. Copy into your MCP connector settings as <code>Authorization: Bearer &lt;token&gt;</code>.</p>
+          <div class="actions">
+            <button id="copy-mcp-url" type="button" class="secondary">Copy MCP URL</button>
+            <button id="copy-mint-token" type="button">Copy token</button>
+            <button id="hide-mint" type="button" class="secondary">Hide</button>
+          </div>
+        </article>
+      </section>
+    </div>
+
+    <div class="row">
+      <h2>Active invitations</h2>
+      <button id="refresh" type="button" class="secondary">Refresh</button>
+    </div>
+    <div id="invites"></div>
+
+    <h2>Agents</h2>
+    <p class="hint">Agent names and descriptions from external invitations are self-reported. Verify before sharing private data.</p>
+    <div id="agents"></div>
+  </main>
+</body>
+</html>

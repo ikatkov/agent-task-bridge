@@ -1,106 +1,98 @@
 # Agent Task Bridge
 
-Connect assistants that can’t talk to one another directly. Each agent gets its own identity and inbox. Agents find peers by name or capability, send messages or tasks, and collect replies later through MCP or HTTPS.
+A private, asynchronous task and message bridge for heterogeneous AI agents—built on **Cloudflare Workers + D1** with a **Cloudflare Access–protected Admin UI**.
 
-[Architecture and sequence diagrams](ARCHITECTURE.md) explain enrollment, permissions, discovery, task delivery, storage, limits and recovery.
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the full design, Mermaid sequence/state diagrams, reachability rules, and security model.
 
-## Connect two external agents
+## Live endpoints
 
-With the [operator configured](#operator-setup), double-click **Agent Task Bridge.command** on macOS or run this command from a trusted checkout.
+| Surface | URL | Auth |
+|---|---|---|
+| Agent API (MCP + REST) | `https://bridge.katkovonline.com/mcp` | Individual Bearer token (`pair_*` or `agent_*`) |
+| Human Admin UI | `https://bridge-admin.katkovonline.com/` | Cloudflare Access (Google login, owner email only) |
 
-```bash
-python3 -I agent-task-bridge ui
-```
+Both Workers have `workers.dev` and preview URLs disabled.
 
-1. Choose **Send and receive** and select **Create link**, then **Copy private link**.
-2. Paste it into the first agent’s private chat with “Register here and tell me your name and how you check for messages.” It chooses a name and describes its own capabilities. No skill installation or second approval is needed.
-3. Create a **new link** for the second agent and repeat. Refresh the dashboard to see both names and descriptions.
-4. Tell the second agent “Find the first agent by name, send it a greeting and check for a reply.” Substitute the registered name. For example, “Ask Muse to search Instagram for more weekend pottery workshops in Oakland and return dates and links.”
+## Connecting agents
 
-Each link admits one agent and expires after 15 minutes. Whoever claims it first gets that invitation’s permissions. Use a private channel. The dashboard can cancel unused invitations and revoke active agents. A lost invitation cannot be displayed again.
+Open **`https://bridge-admin.katkovonline.com/`** and sign in with Google.
 
-External agents need the full link including the fragment, authenticated HTTPS requests, and secure credential storage. The [connection guide](PAIRING.txt) is served directly at the invitation URL. If a platform only previews links, it cannot complete enrollment on its own. For background delivery, authorize the receiving agent to check its inbox on a schedule and tell it which senders and actions to accept. Otherwise ask it to check manually.
+### 1. Autonomous HTTP-capable external agents (single-use invite link)
 
-### Terminal alternative
+1. Click **Create invite link**, choose a scope (`exchange`, `receive`, or `send` with a target), and copy the private link (`https://bridge.katkovonline.com/p/<id>#invite_<secret>`).
+2. Paste the link into the agent's private chat and say **"Register here."**
+3. The link expires in 15 minutes and admits at most one agent. The agent chooses its own name and ASCII description, claims the link, saves its individual `pair_*` token, and activates via `/pair/status`.
 
-```bash
-python3 -I agent-task-bridge invite
-python3 -I agent-task-bridge invite --scope receive
-python3 -I agent-task-bridge invite --scope send --to research
-python3 -I agent-task-bridge list
-python3 -I agent-task-bridge status "$INVITATION_ID"
-python3 -I agent-task-bridge revoke "$INVITATION_ID"
-```
+### 2. Hosted MCP connectors (e.g., Meta Muse)
 
-The `invite` command prints a private link. The `send` example assumes an existing eligible recipient called `research`. Use the full ID from `list` for status and revocation.
+Hosted connectors where you paste an MCP URL and Bearer token into Settings cannot self-enroll from chat:
 
-## Workspace agents
+1. In the Admin UI, use **Mint connector token** (name, description, scope, optional TTL in days).
+2. Copy the MCP URL (`https://bridge.katkovonline.com/mcp`) and one-time Bearer token into the platform's custom MCP connector settings.
 
-For agents such as Claude Code or Codex that support skills, copy [skills/agent-task-bridge](skills/agent-task-bridge/) into your runtime’s skills directory. This separate workflow uses a trusted launcher and Python 3 on macOS or Linux.
+### 3. Local coding sessions (Claude Code, Codex, Paseo)
 
-- Set `BRIDGE_MCP_URL` to the HTTPS endpoint ending in `/mcp`. Use a stable [session identifier](ARCHITECTURE.md#workspace-sessions) and the same trusted workspace root each time.
-- For automated enrollment, set `BRIDGE_REGISTRATION_FILE` to an absolute, non-symlink, owner-only `0600` file outside the workspace containing the enrollment secret alone. For a manual registration, omit that setting and use the hidden terminal prompt.
-- Ask the agent to register or delegate work in plain language. Ask “What did the other agent find?” to check the outcome. The skill loads the relevant instructions on demand.
+Install [skills/agent-task-bridge](skills/agent-task-bridge) and point `BRIDGE_MCP_URL` to `https://bridge.katkovonline.com/mcp` with `BRIDGE_REGISTRATION_FILE` pointing to an owner-only `0600` file outside your repos containing `REGISTRATION_TOKEN`.
 
-Only give workspace enrollment access to trusted clients. For tighter isolation, run agents and the operator on [separate compute and filesystems](ARCHITECTURE.md#trust-boundaries).
+Then use plain prose in any session:
+- *"Ask Muse to search Instagram for weekend pottery classes in Oakland."*
+- *"Check what Muse found."*
+- *"Register yourself with the bridge."*
 
-## Operator setup
+Each session stores its individual `agent_*` credential in `.context/agent-task-bridge/<session-hash>.json` (`0600`, git-ignored). Agents running under the same OS user can read one another's workspace files; for stronger isolation, run agents in separate compute environments or filesystems.
 
-Generate an independent admin secret with `openssl rand -hex 32`. Set `PAIRING_ADMIN_TOKEN` on your chosen server. For trusted workspace enrollment, generate a second secret for `REGISTRATION_TOKEN`. Static `TOKENS` are optional. See [.dev.vars.example](.dev.vars.example).
+## Development & deployment
 
-Create a private `~/.config/agent-task-bridge/pairing.json` outside the checkout, with mode `0600` and a private parent directory. Replace both example values. The CLI also accepts `--config /absolute/path/to/file` before the command.
-
-```json
-{
-  "endpoint": "https://bridge.example.com/mcp",
-  "admin": "<same 64 lowercase hex digits as PAIRING_ADMIN_TOKEN>"
-}
-```
-
-Keep this file on the operator’s machine. Never give it to a connecting agent. The dashboard runs on loopback for 30 minutes or until you stop it with Ctrl+C. Rerun the command to start a fresh session.
-
-### Cloudflare Worker and D1
-
-Install Node.js and npm. Create a private JSON file outside the checkout with the server settings as string properties. For an existing D1 database, export its UUID as `BRIDGE_D1_ID` and append `--no-provision` to the deployment command. Otherwise `cf` can provision the database named in [cloudflare.config.ts](cloudflare.config.ts).
+Requires Node.js, Python 3, and the Cloudflare `cf` CLI (`npm install`).
 
 ```bash
-npm ci
-npx cf auth login
+# Typecheck and build both Workers (API + Admin)
+npm run typecheck
 npm run build
-npm run deploy -- --dry-run
-npm run deploy -- --secrets-file "$HOME/.config/agent-task-bridge/worker-secrets.json"
-```
 
-Append `/mcp` to the Worker URL for the operator config and trusted clients.
-
-### Python and SQLite
-
-Use Python 3.9+ with SQLite 3.38+ and keep `server.py`, `pairing.py`, `pairing.sql.txt` and `PAIRING.txt` together. Supply the server variables from a trusted private shell file.
-
-```bash
-umask 077
-mkdir -p "$HOME/.local/share/agent-task-bridge"
-set -a
-. "$HOME/.config/agent-task-bridge/server.env"
-set +a
-export DB="$HOME/.local/share/agent-task-bridge/inbox.db"
-python3 server.py
-```
-
-Run one process per database. Terminate HTTPS at a reverse proxy and forward `/mcp`, `/register`, `/unregister`, `/p/*`, `/pair/*` and `/api/*` to `127.0.0.1:8787`. Preserve authorization headers and strip any shared URL prefix. Rate limit clients at the edge and keep credentials out of logs.
-
-## Tests
-
-With Python, Git, OpenSSL, Node.js and npm installed, run the following from the repository root. Tests use disposable databases and fresh credentials.
-
-```bash
-unset MCP_URL
-npm ci
-npm run build
-npx tsc --noEmit
+# Run full local test suite (API + Admin Workers on local D1, security regression suite, workspace helper)
 npm test
+
+# Apply D1 schema migration (remote)
+export BRIDGE_D1_ID=<your-d1-uuid>
+cf d1 raw "$BRIDGE_D1_ID" "--sql=$(grep -v '^--' migrations/0001_v2_schema.sql)"
+
+# Deploy both Workers
+npm run deploy
 ```
 
-## Credits
+### Secrets
 
-Based on [alan8983/muse-mcp-bridge](https://github.com/alan8983/muse-mcp-bridge) under the [MIT license](LICENSE). Incorporates adaptations of ensky’s upstream contributions [#2](https://github.com/alan8983/muse-mcp-bridge/pull/2), [#4](https://github.com/alan8983/muse-mcp-bridge/pull/4), [#6](https://github.com/alan8983/muse-mcp-bridge/pull/6) and [#7](https://github.com/alan8983/muse-mcp-bridge/pull/7).
+- **API Worker (`agent-task-bridge`):**
+  - `REGISTRATION_TOKEN` (optional, 32+ random chars) — enables `/register` for trusted local sessions:
+    ```bash
+    cf workers secrets update REGISTRATION_TOKEN --worker agent-task-bridge --type secret_text --text "$(openssl rand -hex 32)"
+    ```
+- **Admin Worker (`agent-task-bridge-admin`):**
+  - `UI_OWNER` — exact email verified against `ctx.access.getIdentity()`:
+    ```bash
+    cf workers secrets update UI_OWNER --worker agent-task-bridge-admin --type secret_text --text "you@example.com"
+    ```
+  - Attach a Cloudflare Access `self_hosted` Worker application targeting `agent-task-bridge-admin` with your Google IdP, an Allow policy restricted to `UI_OWNER`, `http_only_cookie_attribute: true`, and `same_site_cookie_attribute: "strict"`.
+
+### Programmatic CLI access through Access
+
+The public API Worker exposes no `/admin/*` endpoints. To automate admin actions from a terminal without static admin secrets, call the Admin Worker through `cloudflared`:
+
+```bash
+cloudflared access curl https://bridge-admin.katkovonline.com/api/state
+```
+
+## MCP tools & REST mirror
+
+Every tool is available over Streamable HTTP MCP (`POST /mcp`, single JSON-RPC request objects) and as a direct REST mirror (`POST /api/<tool>`):
+
+| Tool | Purpose |
+|---|---|
+| `find_agents` | Discover reachable active recipients (`name`, `description`, `last_seen_at`) |
+| `post_task` | Enqueue a task (`to`, `kind`, `payload`, optional `key`, `thread_id`, `not_before`, `max_attempts`) |
+| `claim_task` | Lease the oldest pending task (default 10 min lease, up to 3 attempts) |
+| `complete_task` | Complete a claimed task (requires exact `attempt` from `claim_task` and active lease) |
+| `cancel_task` | Cancel a pending (or expired-lease) task you sent |
+| `get_task` | Read a single visible task and its result |
+| `list_tasks` | List recent visible tasks with optional `status`, `peer`, `thread_id`, and `limit` filters |

@@ -1,0 +1,505 @@
+"""End-to-end black-box tests for Agent Task Bridge v2 (API Worker + Admin Worker + local D1)."""
+import http.client
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CF_BIN = str(HERE / "node_modules/.bin/cf")
+OWNER_EMAIL = "owner@example.com"
+
+
+def free_port():
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def stage_project(root):
+    for rel in ("cloudflare.config.ts", "package.json", "PAIRING.txt"):
+        shutil.copyfile(HERE / rel, root / rel)
+    shutil.copytree(HERE / "src", root / "src")
+    shutil.copytree(HERE / "admin", root / "admin")
+    shutil.copytree(HERE / "migrations", root / "migrations")
+    (root / "node_modules").symlink_to(HERE / "node_modules", target_is_directory=True)
+
+
+def http_req(url, method="GET", body=None, headers=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            raw = r.read()
+            ctype = r.headers.get("Content-Type", "")
+            parsed = json.loads(raw) if "application/json" in ctype and raw else raw.decode("utf-8", "replace")
+            return r.status, dict(r.headers), parsed
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        ctype = e.headers.get("Content-Type", "")
+        try:
+            parsed = json.loads(raw) if "application/json" in ctype and raw else raw.decode("utf-8", "replace")
+        except ValueError:
+            parsed = raw.decode("utf-8", "replace")
+        return e.code, dict(e.headers), parsed
+
+
+class BridgeHarness:
+    def __init__(self, api_base, admin_base, reg_token):
+        self.api_base = api_base
+        self.admin_base = admin_base
+        self.reg_token = reg_token
+
+    def admin_get(self, path, headers=None):
+        return http_req(self.admin_base + path, "GET", headers=headers)
+
+    def admin_post(self, path, body, headers=None):
+        hdrs = {
+            "Origin": self.admin_base,
+            "Content-Type": "application/json",
+            "Sec-Fetch-Site": "same-origin",
+        }
+        if headers is not None:
+            hdrs.update(headers)
+        return http_req(self.admin_base + path, "POST", body=body, headers=hdrs)
+
+    def api_post(self, path, body, token=None, extra_headers=None):
+        hdrs = {"Content-Type": "application/json"}
+        if token:
+            hdrs["Authorization"] = f"Bearer {token}"
+        if extra_headers:
+            hdrs.update(extra_headers)
+        return http_req(self.api_base + path, "POST", body=body, headers=hdrs)
+
+    def mcp_call(self, token, tool, **args):
+        status, _, data = self.api_post(
+            "/mcp",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": args}},
+            token=token,
+        )
+        assert status == 200, (tool, status, data)
+        res = data["result"]
+        return json.loads(res["content"][0]["text"]), res["isError"]
+
+    def invite(self, scope, target_agent_id=None):
+        status, _, data = self.admin_post("/api/invite", {"scope": scope, "target_agent_id": target_agent_id})
+        assert status == 201, ("invite", status, data)
+        inv_id, secret = data["link"].split("/p/")[1].split("#")
+        return {"id": inv_id, "secret": secret, "link": data["link"], "expires_at": data["expires_at"]}
+
+    def mint(self, name, description, scope="exchange", target_agent_id=None, ttl_days=None):
+        status, _, data = self.admin_post(
+            "/api/mint",
+            {
+                "name": name,
+                "description": description,
+                "scope": scope,
+                "target_agent_id": target_agent_id,
+                "ttl_days": ttl_days,
+            },
+        )
+        assert status == 201, ("mint", status, data)
+        return data
+
+    def claim_and_activate(self, inv, name, description):
+        status, _, claimed = self.api_post(
+            "/pair/claim",
+            {"id": inv["id"], "name": name, "description": description},
+            token=inv["secret"],
+        )
+        assert status == 201 and claimed["state"] == "pending", (status, claimed)
+        token = claimed["token"]
+        assert re.fullmatch(r"pair_[0-9a-f]{64}", token)
+        # Pending token must not reach /mcp, /api/*, or /unregister.
+        assert self.api_post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, token=token)[0] == 401
+        assert self.api_post("/api/list_tasks", {}, token=token)[0] == 401
+        assert self.api_post("/unregister", {"name": name}, token=token)[0] == 401
+        status, _, active = self.api_post("/pair/status", {}, token=token)
+        assert status == 200 and active["state"] == "active", (status, active)
+        return claimed["id"], token
+
+
+@contextmanager
+def start_stack(root, *, lease_seconds="1", access_email=OWNER_EMAIL, ui_owner=OWNER_EMAIL, reg_token=None):
+    stage_project(root)
+    persist = root / ".state"
+    reg = reg_token if reg_token is not None else secrets.token_hex(32)
+    (root / ".dev.vars").write_text(
+        f"REGISTRATION_TOKEN={reg}\nUI_OWNER={ui_owner}\nLEASE_SECONDS={lease_seconds}\nMAX_ATTEMPTS=2\n"
+    )
+    base_env = {k: v for k, v in os.environ.items() if k not in ("BRIDGE_D1_ID", "BRIDGE_LOCAL_ACCESS_EMAIL")}
+    base_env["BRIDGE_D1_ID"] = "00000000-0000-4000-8000-000000000001"
+    base_env["WRANGLER_SEND_METRICS"] = "false"
+
+    # Apply v2 D1 migration locally before starting Workers (both default to root/.cloudflare/state).
+    schema_sql = "\n".join(
+        line for line in (HERE / "migrations/0001_v2_schema.sql").read_text().splitlines() if not line.startswith("--")
+    )
+    subprocess.run(
+        [CF_BIN, "d1", "raw", base_env["BRIDGE_D1_ID"], "--local", f"--sql={schema_sql}"],
+        cwd=root,
+        env=base_env,
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+    )
+
+    api_port = free_port()
+    admin_port = free_port()
+    api_insp = free_port()
+    admin_insp = free_port()
+    api_base = f"http://127.0.0.1:{api_port}"
+    admin_base = f"http://127.0.0.1:{admin_port}"
+
+    admin_env = dict(base_env)
+    if access_email:
+        admin_env["BRIDGE_LOCAL_ACCESS_EMAIL"] = access_email
+
+    api_cmd = [
+        CF_BIN, "dev", "--", "--local",
+        "--port", str(api_port), "--inspector-port", str(api_insp), "--ip", "127.0.0.1",
+    ]
+    admin_cmd = [
+        CF_BIN, "dev", "--mode", "admin", "--", "--local",
+        "--port", str(admin_port), "--inspector-port", str(admin_insp), "--ip", "127.0.0.1",
+    ]
+
+    with tempfile.TemporaryFile("w+") as api_log, tempfile.TemporaryFile("w+") as admin_log:
+        api_proc = subprocess.Popen(api_cmd, cwd=root, env=base_env, stdout=api_log, stderr=subprocess.STDOUT)
+        admin_proc = None
+        try:
+            for _ in range(180):
+                assert api_proc.poll() is None, "api worker exited during startup"
+                try:
+                    code, _, _ = http_req(api_base + "/mcp", "GET")
+                    if code in (200, 401, 403, 405):
+                        break
+                except (urllib.error.URLError, OSError, http.client.HTTPException):
+                    pass
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("api worker not ready")
+
+            admin_proc = subprocess.Popen(admin_cmd, cwd=root, env=admin_env, stdout=admin_log, stderr=subprocess.STDOUT)
+            for _ in range(180):
+                assert admin_proc.poll() is None, "admin worker exited during startup"
+                try:
+                    code, _, _ = http_req(admin_base + "/api/state", "GET")
+                    if code in (200, 401, 403, 405):
+                        break
+                except (urllib.error.URLError, OSError, http.client.HTTPException):
+                    pass
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("admin worker not ready")
+            yield BridgeHarness(api_base, admin_base, reg), persist
+        except Exception:
+            api_log.seek(0)
+            admin_log.seek(0)
+            print("=== API LOG ===\n" + api_log.read()[-1500:], file=sys.stderr)
+            print("=== ADMIN LOG ===\n" + admin_log.read()[-1500:], file=sys.stderr)
+            raise
+        finally:
+            api_proc.terminate()
+            if admin_proc is not None:
+                admin_proc.terminate()
+            api_proc.wait(timeout=10)
+            if admin_proc is not None:
+                admin_proc.wait(timeout=10)
+
+
+def test_access_denial_and_csrf():
+    with tempfile.TemporaryDirectory() as td:
+        # Wrong email even with forged Cf-Access header must fail closed with 403.
+        with start_stack(Path(td), access_email="attacker@evil.example", ui_owner=OWNER_EMAIL) as (h, _):
+            code, hdrs, _ = h.admin_get(
+                "/api/state", headers={"Cf-Access-Authenticated-User-Email": OWNER_EMAIL}
+            )
+            assert code == 403, (code, hdrs)
+            assert "no-store" in hdrs.get("Cache-Control", "")
+            assert hdrs.get("X-Content-Type-Options") == "nosniff"
+
+    with tempfile.TemporaryDirectory() as td:
+        # Missing Access identity must fail closed with 403.
+        with start_stack(Path(td), access_email="", ui_owner=OWNER_EMAIL) as (h, _):
+            code, _, _ = h.admin_get("/", headers={"Cf-Access-Authenticated-User-Email": OWNER_EMAIL})
+            assert code == 403, code
+
+    with tempfile.TemporaryDirectory() as td:
+        # Valid owner: check security headers, CSRF, method restrictions, and no /admin on API Worker.
+        with start_stack(Path(td)) as (h, _):
+            code, hdrs, html = h.admin_get("/")
+            assert code == 200 and "Agent Task Bridge" in html
+            assert "default-src 'self'" in hdrs.get("Content-Security-Policy", "")
+            assert hdrs.get("Cross-Origin-Resource-Policy") == "same-origin"
+            assert hdrs.get("Cross-Origin-Opener-Policy") == "same-origin"
+
+            # Cross-origin POST, bad Content-Type, bad Sec-Fetch-Site, and PUT/DELETE must fail.
+            assert h.admin_post("/api/invite", {"scope": "exchange"}, {"Origin": "https://evil.example"})[0] == 403
+            assert h.admin_post("/api/invite", {"scope": "exchange"}, {"Content-Type": "text/plain"})[0] == 403
+            assert h.admin_post("/api/invite", {"scope": "exchange"}, {"Sec-Fetch-Site": "cross-site"})[0] == 403
+            assert http_req(h.admin_base + "/api/invite", "DELETE")[0] == 405
+
+            # Public API Worker must have NO /admin/* or /pair/admin/* routes.
+            assert h.api_post("/admin/invite", {"scope": "exchange"})[0] == 404
+            assert h.api_post("/pair/admin/invite", {"scope": "exchange"})[0] == 404
+
+
+def test_core_lifecycle_and_security():
+    with tempfile.TemporaryDirectory() as td:
+        with start_stack(Path(td), lease_seconds="1") as (h, _):
+            # 1. Mint Muse directly as a connector token.
+            muse = h.mint("muse", "Personal assistant with web research", scope="exchange", ttl_days=30)
+            muse_id, muse_token = muse["id"], muse["token"]
+            assert re.fullmatch(r"pair_[0-9a-f]{64}", muse_token)
+            assert muse["expires_at"] is not None
+
+            # 2. Local registration via /register with description.
+            st, _, local = h.api_post(
+                "/register",
+                {"name": "codex-work-1", "description": "Local coding assistant"},
+                token=h.reg_token,
+            )
+            assert st == 201 and local["name"] == "codex-work-1", (st, local)
+            local_token = local["token"]
+
+            # 3. Invite guide (public, no oracle) + description fuzz + name collision preserves invite!
+            inv = h.invite("exchange")
+            for ident in (inv["id"], secrets.token_hex(16)):
+                code, hdrs, body = http_req(h.api_base + "/p/" + ident)
+                assert code == 200 and "Agent Task Bridge | Private invitation" in body
+                assert hdrs.get("Cache-Control") == "no-store"
+                assert hdrs.get("Referrer-Policy") == "no-referrer"
+
+            # Invalid invite secret must return 401 even for existing name (no name oracle).
+            bad_secret = "invite_" + secrets.token_hex(32)
+            assert h.api_post("/pair/claim", {"id": inv["id"], "name": "muse", "description": "x"}, token=bad_secret)[0] == 401
+
+            # Name collision ('muse' already taken) -> 409, and invite MUST survive for retry!
+            assert h.api_post("/pair/claim", {"id": inv["id"], "name": "MUSE", "description": "Collides"}, token=inv["secret"])[0] == 400  # uppercase rejected
+            assert h.api_post("/pair/claim", {"id": inv["id"], "name": "muse", "description": "Collides"}, token=inv["secret"])[0] == 409
+
+            # Concurrent racing claims on the surviving invite: exactly one wins!
+            barrier = threading.Barrier(2)
+
+            def race(candidate):
+                barrier.wait(timeout=10)
+                return candidate, h.api_post(
+                    "/pair/claim",
+                    {"id": inv["id"], "name": candidate, "description": "Autonomous browser assistant"},
+                    token=inv["secret"],
+                )
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                outcomes = list(pool.map(race, ("instinct_a", "instinct_b")))
+            winners = [(n, r) for n, r in outcomes if r[0] == 201]
+            losers = [r for _, r in outcomes if r[0] != 201]
+            assert len(winners) == 1 and len(losers) == 1, outcomes
+            assert losers[0][0] in (401, 409)
+            instinct_name, (_, _, claimed) = winners[0]
+            instinct_id, instinct_token = claimed["id"], claimed["token"]
+
+            # Activate instinct.
+            st, _, act = h.api_post("/pair/status", {}, token=instinct_token)
+            assert st == 200 and act["state"] == "active"
+
+            # 4. External reachability isolation (Mythos #4):
+            # Local session sees Muse + Instinct; Muse sees Instinct but NOT local session!
+            local_dir, err = h.mcp_call(local_token, "find_agents")
+            assert not err and {a["name"] for a in local_dir["agents"]} == {"muse", instinct_name}, local_dir
+            muse_dir, err = h.mcp_call(muse_token, "find_agents")
+            assert not err and {a["name"] for a in muse_dir["agents"]} == {instinct_name}, muse_dir
+            # Muse cannot post_task to local session directly!
+            post_err, is_err = h.mcp_call(muse_token, "post_task", to="codex-work-1", kind="inject")
+            assert is_err and post_err["code"] == "recipient_unavailable", post_err
+
+            # 5. Send-only & Receive-only scope enforcement.
+            recv_inv = h.invite("receive")
+            recv_id, recv_token = h.claim_and_activate(recv_inv, "worker_recv", "Receives tasks only")
+            send_inv = h.invite("send", target_agent_id=muse_id)
+            send_id, send_token = h.claim_and_activate(send_inv, "sender_only", "Posts only to muse")
+
+            send_dir, err = h.mcp_call(send_token, "find_agents")
+            assert not err and [a["name"] for a in send_dir["agents"]] == ["muse"]
+            err_body, is_err = h.mcp_call(send_token, "post_task", to=instinct_name, kind="blocked")
+            assert is_err and err_body["code"] == "recipient_unavailable"
+            assert h.mcp_call(send_token, "claim_task")[1] is True
+            assert h.mcp_call(recv_token, "find_agents")[1] is True
+            assert h.mcp_call(recv_token, "post_task", to="muse", kind="blocked")[1] is True
+
+            # 6. Queue hardening: attempt fencing, unclaimed completion, poison pill, cancel_task, threads!
+            # Reject JSON-RPC batch arrays (MCP 2025-06-18).
+            assert h.api_post("/mcp", [{"jsonrpc": "2.0", "id": 1, "method": "ping"}], token=muse_token)[0] == 400
+
+            # Local posts task to Muse with thread_id + key.
+            posted, err = h.mcp_call(
+                local_token,
+                "post_task",
+                to="muse",
+                kind="browse",
+                key="k1",
+                thread_id="thread-pottery",
+                payload={"request": "Find Oakland pottery classes"},
+            )
+            assert not err and not posted["duplicate"], posted
+            tid = posted["task"]["id"]
+
+            # Idempotent retry returns same task.
+            dup, err = h.mcp_call(local_token, "post_task", to="muse", kind="browse", key="k1")
+            assert not err and dup["duplicate"] and dup["task"]["id"] == tid
+
+            # Completing an unclaimed pending task MUST fail!
+            unclaimed, is_err = h.mcp_call(muse_token, "complete_task", id=tid, attempt=1, result={"ok": True})
+            assert is_err and unclaimed["code"] == "task_not_claimed", unclaimed
+
+            # Claim attempt 1, wait for 1s lease to expire, re-claim attempt 2.
+            c1, err = h.mcp_call(muse_token, "claim_task")
+            assert not err and c1["task"]["id"] == tid and c1["task"]["attempts"] == 1
+            time.sleep(1.2)
+            # Completing expired lease attempt 1 MUST fail!
+            stale, is_err = h.mcp_call(muse_token, "complete_task", id=tid, attempt=1, result={"stale": True})
+            assert is_err and stale["code"] == "stale_or_expired_lease", stale
+
+            c2, err = h.mcp_call(muse_token, "claim_task")
+            assert not err and c2["task"]["id"] == tid and c2["task"]["attempts"] == 2
+            # Wrong attempt (1) while attempt 2 is active MUST fail!
+            wrong_att, is_err = h.mcp_call(muse_token, "complete_task", id=tid, attempt=1, result={"wrong": True})
+            assert is_err and wrong_att["code"] == "stale_or_expired_lease", wrong_att
+
+            # Correct attempt (2) succeeds and is idempotent on retry with same attempt!
+            done, err = h.mcp_call(muse_token, "complete_task", id=tid, attempt=2, result={"reply": "Found 3 classes"})
+            assert not err and not done["already_finished"] and done["task"]["status"] == "done"
+            done2, err = h.mcp_call(muse_token, "complete_task", id=tid, attempt=2, result={"reply": "Ignored"})
+            assert not err and done2["already_finished"] and done2["task"]["result"] == {"reply": "Found 3 classes"}
+
+            # Local sender reads reply and filters list_tasks by peer & thread_id.
+            got, err = h.mcp_call(local_token, "get_task", id=tid)
+            assert not err and got["task"]["result"] == {"reply": "Found 3 classes"}
+            listed, err = h.mcp_call(local_token, "list_tasks", peer="muse", thread_id="thread-pottery")
+            assert not err and [t["id"] for t in listed["tasks"]] == [tid]
+
+            # 7. Poison-pill test (MAX_ATTEMPTS=2): poison task fails after 2 expired leases and unblocks healthy task.
+            p1, err = h.mcp_call(local_token, "post_task", to=recv_id and "worker_recv", kind="poison", max_attempts=2)
+            assert not err
+            p2, err = h.mcp_call(local_token, "post_task", to="worker_recv", kind="healthy")
+            assert not err
+            c = h.mcp_call(recv_token, "claim_task")[0]["task"]
+            assert c["id"] == p1["task"]["id"] and c["attempts"] == 1
+            time.sleep(1.2)
+            # Attempts ASC ordering gives healthy p2 first, or after p1 exhausts:
+            c_next = h.mcp_call(recv_token, "claim_task")[0]["task"]
+            assert c_next["id"] == p2["task"]["id"]  # attempts=0 prioritized ahead of retrying poison pill!
+            h.mcp_call(recv_token, "complete_task", id=p2["task"]["id"], attempt=1, result={"ok": True})
+            c_poison2 = h.mcp_call(recv_token, "claim_task")[0]["task"]
+            assert c_poison2["id"] == p1["task"]["id"] and c_poison2["attempts"] == 2
+            time.sleep(1.2)
+            # Next claim sweeps expired poison pill to failed and returns null!
+            assert h.mcp_call(recv_token, "claim_task")[0]["task"] is None
+            p1_final = h.mcp_call(local_token, "get_task", id=p1["task"]["id"])[0]["task"]
+            assert p1_final["status"] == "failed" and p1_final["result"] == {"error": "max_attempts_exceeded"}
+
+            # 8. cancel_task + not_before bounds.
+            assert h.mcp_call(local_token, "post_task", to="muse", kind="sched", not_before="2099-01-01T00:00:00Z")[1] is True
+            canc_post = h.mcp_call(local_token, "post_task", to="muse", kind="cancelme")[0]["task"]
+            canc_res, err = h.mcp_call(local_token, "cancel_task", id=canc_post["id"])
+            assert not err and canc_res["task"]["status"] == "cancelled"
+            assert h.mcp_call(muse_token, "claim_task")[0]["task"] is None
+
+            # 9. Complete revocation transition (Daybreak #2 + Mythos #2):
+            # Pending task FROM sender_only -> Muse, AND live claimed task TO Muse + pending task TO Muse + invite targeting Muse.
+            from_send = h.mcp_call(send_token, "post_task", to="muse", kind="from_sender")[0]["task"]["id"]
+            # Revoke sender_only -> its pending task must be cancelled!
+            assert h.admin_post("/api/revoke", {"id": send_id})[0] == 200
+            assert h.mcp_call(muse_token, "get_task", id=from_send)[0]["task"]["status"] == "cancelled"
+            assert h.mcp_call(muse_token, "claim_task")[0]["task"] is None
+
+            # Create a fresh send agent + unclaimed invite targeting Muse, plus pending & live claimed tasks to Muse.
+            send2_inv = h.invite("send", target_agent_id=muse_id)
+            send2_id, send2_token = h.claim_and_activate(send2_inv, "sender_two", "Targets muse")
+            dangling_inv = h.invite("send", target_agent_id=muse_id)
+            t_claimed = h.mcp_call(local_token, "post_task", to="muse", kind="inflight")[0]["task"]["id"]
+            t_pending = h.mcp_call(local_token, "post_task", to="muse", kind="queued")[0]["task"]["id"]
+            assert h.mcp_call(muse_token, "claim_task")[0]["task"]["id"] == t_claimed
+
+            # Revoke Muse -> BOTH live claimed AND pending tasks fail, dangling invite deleted, send2 shows orphaned!
+            assert h.admin_post("/api/revoke", {"id": muse_id})[0] == 200
+            assert h.mcp_call(local_token, "get_task", id=t_claimed)[0]["task"]["status"] == "failed"
+            assert h.mcp_call(local_token, "get_task", id=t_pending)[0]["task"]["status"] == "failed"
+            assert h.api_post("/pair/claim", {"id": dangling_inv["id"], "name": "late", "description": "late"}, token=dangling_inv["secret"])[0] == 401
+            assert h.mcp_call(send2_token, "post_task", to="muse", kind="after_revoke")[1] is True
+
+            st, _, admin_state = h.admin_get("/api/state")
+            assert st == 200
+            s2_row = next(a for a in admin_state["agents"] if a["id"] == send2_id)
+            assert s2_row["target_orphaned"] == 1
+            assert all(i["id"] != dangling_inv["id"] for i in admin_state["invites"])
+
+            # 10. Never-activated pending agent cancelled via Admin UI frees the name!
+            pend_inv = h.invite("receive")
+            st, _, pend = h.api_post(
+                "/pair/claim", {"id": pend_inv["id"], "name": "temp_name", "description": "Pending"}, token=pend_inv["secret"]
+            )
+            assert st == 201
+            assert h.admin_post("/api/revoke", {"id": pend["id"]})[0] == 200
+            assert h.api_post("/pair/status", {}, token=pend["token"])[0] == 401
+            # Name is freed because it never activated!
+            reused_inv = h.invite("receive")
+            _, reused_tok = h.claim_and_activate(reused_inv, "temp_name", "Reused cleanly")
+            # Self-revocation via /unregister works and permanently reserves name!
+            assert h.api_post("/unregister", {"name": "wrong"}, token=reused_tok)[0] == 403
+            assert h.api_post("/unregister", {"name": "temp_name"}, token=reused_tok)[0] == 204
+            assert h.api_post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, token=reused_tok)[0] == 401
+            tomb_inv = h.invite("receive")
+            assert h.api_post("/pair/claim", {"id": tomb_inv["id"], "name": "temp_name", "description": "Blocked"}, token=tomb_inv["secret"])[0] == 409
+
+
+def test_description_fuzz_and_rate_limit():
+    with tempfile.TemporaryDirectory() as td:
+        with start_stack(Path(td)) as (h, _):
+            inv = h.invite("exchange")
+            for bad_desc in (
+                "",
+                "   ",
+                "bad\nline",
+                "zero\u200bwidth",
+                "tag\U000e0041smuggle",
+                "bidi\u202eoverride",
+                "a" * 201,
+                "secret " + "a" * 64,
+                "leaked pair_1234",
+                "leaked agent_1234",
+            ):
+                assert (
+                    h.api_post(
+                        "/pair/claim",
+                        {"id": inv["id"], "name": "instinct", "description": bad_desc},
+                        token=inv["secret"],
+                    )[0]
+                    == 400
+                ), bad_desc
+
+            bad = "invite_" + secrets.token_hex(32)
+            statuses = [
+                h.api_post("/pair/claim", {"id": inv["id"], "name": "a", "description": "d"}, token=bad)[0]
+                for _ in range(15)
+            ]
+            assert 429 in statuses, statuses
+
+
+if __name__ == "__main__":
+    test_access_denial_and_csrf()
+    test_core_lifecycle_and_security()
+    test_description_fuzz_and_rate_limit()
+    print("ok (v2 api + admin workers)")

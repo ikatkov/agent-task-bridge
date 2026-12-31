@@ -1,0 +1,325 @@
+const el = (id) => document.getElementById(id);
+
+let issuedInvite = null;
+let issuedMint = null;
+let currentState = null;
+
+function setNotice(text, isError = false) {
+  const node = el("notice");
+  node.textContent = text;
+  node.className = isError ? "notice error" : "notice";
+}
+
+function fmtTime(unixSec) {
+  if (!unixSec) return "never";
+  return new Date(unixSec * 1000).toLocaleString();
+}
+
+async function apiGet(path) {
+  const res = await fetch(path, { method: "GET", redirect: "error", credentials: "same-origin" });
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  return res.json();
+}
+
+async function apiPost(path, body) {
+  const res = await fetch(path, {
+    method: "POST",
+    redirect: "error",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.code || "HTTP " + res.status);
+  return data;
+}
+
+function hideInvite() {
+  issuedInvite = null;
+  el("issued-invite").hidden = true;
+  el("copy-invite").textContent = "Copy private link";
+}
+
+function hideMint() {
+  issuedMint = null;
+  el("issued-mint").hidden = true;
+  el("copy-mint-token").textContent = "Copy token";
+  el("copy-mcp-url").textContent = "Copy MCP URL";
+}
+
+function populateTargetSelect(selectEl, receivers) {
+  const previous = selectEl.value;
+  selectEl.replaceChildren();
+  if (!receivers.length) {
+    const opt = document.createElement("option");
+    opt.value = "";
+    opt.textContent = "No active receiving agents available";
+    selectEl.append(opt);
+    return;
+  }
+  for (const agent of receivers) {
+    const opt = document.createElement("option");
+    opt.value = agent.id;
+    opt.textContent = `${agent.name} (${agent.enrollment})`;
+    selectEl.append(opt);
+  }
+  if (receivers.some((a) => a.id === previous)) selectEl.value = previous;
+}
+
+function badge(text, cls = "") {
+  const span = document.createElement("span");
+  span.className = cls ? `badge ${cls}` : "badge";
+  span.textContent = text;
+  return span;
+}
+
+function renderInvites(invites) {
+  const box = el("invites");
+  if (!invites.length) {
+    const p = document.createElement("p");
+    p.className = "empty";
+    p.textContent = "No active unclaimed invitations.";
+    box.replaceChildren(p);
+    return;
+  }
+  const ul = document.createElement("ul");
+  ul.className = "list";
+  for (const inv of invites) {
+    const li = document.createElement("li");
+    const info = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = `Invite ${inv.id.slice(0, 8)}`;
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.append(
+      badge("invited", "pending"),
+      badge(inv.target_name ? `send → ${inv.target_name}` : inv.scope),
+      document.createTextNode(`expires ${fmtTime(inv.expires_at)}`)
+    );
+    info.append(title, meta);
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "secondary";
+    btn.textContent = "Cancel";
+    btn.onclick = async () => {
+      if (!confirm(`Cancel invitation ${inv.id.slice(0, 8)}?`)) return;
+      try {
+        await apiPost("/api/cancel-invite", { id: inv.id });
+        if (issuedInvite && issuedInvite.id === inv.id) hideInvite();
+        setNotice("Invitation cancelled.");
+        await refresh();
+      } catch (e) {
+        setNotice("Failed to cancel invitation: " + e.message, true);
+      }
+    };
+    li.append(info, btn);
+    ul.append(li);
+  }
+  box.replaceChildren(ul);
+}
+
+function renderAgents(agents) {
+  const box = el("agents");
+  if (!agents.length) {
+    const p = document.createElement("p");
+    p.className = "empty";
+    p.textContent = "No agents registered yet.";
+    box.replaceChildren(p);
+    return;
+  }
+  const ul = document.createElement("ul");
+  ul.className = "list";
+  for (const agent of agents) {
+    const li = document.createElement("li");
+    const info = document.createElement("div");
+    const title = document.createElement("strong");
+    title.textContent = agent.name;
+    info.append(title);
+
+    if (agent.description) {
+      const desc = document.createElement("p");
+      desc.className = "desc";
+      desc.textContent =
+        agent.enrollment !== "mint"
+          ? `Self-reported: ${agent.description}`
+          : agent.description;
+      info.append(desc);
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.append(
+      badge(agent.state, agent.state),
+      badge(agent.enrollment),
+      badge(agent.target_name ? `send → ${agent.target_name}` : agent.scope)
+    );
+    if (agent.target_orphaned) {
+      meta.append(badge("orphaned target", "warn"));
+    }
+    const details = [
+      `id ${agent.id.slice(0, 8)}`,
+      `inbox ${agent.open_inbox || 0}`,
+      `sent ${agent.open_sent || 0}`,
+      agent.last_seen_at ? `last seen ${fmtTime(agent.last_seen_at)}` : "never seen",
+    ];
+    if (agent.expires_at && agent.state !== "revoked") {
+      details.push(`expires ${fmtTime(agent.expires_at)}`);
+    }
+    meta.append(document.createTextNode(details.join(" · ")));
+    info.append(meta);
+
+    if (agent.state !== "revoked") {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "danger";
+      btn.textContent = agent.state === "pending" ? "Cancel" : "Revoke";
+      btn.onclick = async () => {
+        const msg =
+          agent.state === "pending"
+            ? `Cancel pending agent '${agent.name}'?`
+            : `Revoke '${agent.name}'? Its token will stop working, its pending tasks will be cancelled, and tasks addressed to it will fail.`;
+        if (!confirm(msg)) return;
+        try {
+          await apiPost("/api/revoke", { id: agent.id });
+          setNotice(`Access revoked for ${agent.name}.`);
+          await refresh();
+        } catch (e) {
+          setNotice("Revocation failed: " + e.message, true);
+        }
+      };
+      li.append(info, btn);
+    } else {
+      li.append(info);
+    }
+    ul.append(li);
+  }
+  box.replaceChildren(ul);
+}
+
+async function refresh() {
+  try {
+    const state = await apiGet("/api/state");
+    currentState = state;
+    el("owner").textContent = state.owner || "";
+    el("endpoint").textContent = `MCP Endpoint: ${state.mcp_url}`;
+    const receivers = state.agents.filter((a) => a.state === "active" && a.scope !== "send");
+    populateTargetSelect(el("invite-target"), receivers);
+    populateTargetSelect(el("mint-target"), receivers);
+    if (issuedInvite && !state.invites.some((i) => i.id === issuedInvite.id)) hideInvite();
+    renderInvites(state.invites);
+    renderAgents(state.agents);
+    el("invite-btn").disabled = false;
+    el("mint-btn").disabled = false;
+  } catch (e) {
+    el("endpoint").textContent = "Failed to load bridge state. Check Cloudflare Access session.";
+    setNotice("Refresh failed: " + e.message, true);
+  }
+}
+
+el("invite-scope").onchange = () => {
+  const isSend = el("invite-scope").value === "send";
+  el("invite-target-wrap").hidden = !isSend;
+  el("invite-target").required = isSend;
+};
+
+el("mint-scope").onchange = () => {
+  const isSend = el("mint-scope").value === "send";
+  el("mint-target-wrap").hidden = !isSend;
+  el("mint-target").required = isSend;
+};
+
+el("invite-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const scope = el("invite-scope").value;
+  const target = scope === "send" ? el("invite-target").value : null;
+  if (scope === "send" && !target) {
+    setNotice("Select an active receiving target for a send-only invite.", true);
+    return;
+  }
+  el("invite-btn").disabled = true;
+  hideInvite();
+  setNotice("");
+  try {
+    issuedInvite = await apiPost("/api/invite", { scope, target_agent_id: target });
+    el("invite-expires").textContent = `Private link ready · expires ${fmtTime(issuedInvite.expires_at)}`;
+    el("issued-invite").hidden = false;
+    setNotice("Invite link created.");
+    await refresh();
+  } catch (e) {
+    setNotice("Could not create invite: " + e.message, true);
+  } finally {
+    el("invite-btn").disabled = false;
+  }
+};
+
+el("mint-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const scope = el("mint-scope").value;
+  const target = scope === "send" ? el("mint-target").value : null;
+  if (scope === "send" && !target) {
+    setNotice("Select an active receiving target for a send-only agent.", true);
+    return;
+  }
+  const ttlRaw = el("mint-ttl").value.trim();
+  const body = {
+    name: el("mint-name").value.trim(),
+    description: el("mint-desc").value.trim(),
+    scope,
+    target_agent_id: target,
+    ttl_days: ttlRaw ? Number(ttlRaw) : null,
+  };
+  el("mint-btn").disabled = true;
+  hideMint();
+  setNotice("");
+  try {
+    issuedMint = await apiPost("/api/mint", body);
+    el("mint-summary").textContent = `Connector token ready for '${issuedMint.name}'`;
+    el("issued-mint").hidden = false;
+    el("mint-name").value = "";
+    el("mint-desc").value = "";
+    el("mint-ttl").value = "";
+    setNotice(`Minted token for ${issuedMint.name}.`);
+    await refresh();
+  } catch (e) {
+    setNotice("Could not mint token: " + e.message, true);
+  } finally {
+    el("mint-btn").disabled = false;
+  }
+};
+
+el("copy-invite").onclick = async () => {
+  if (!issuedInvite) return;
+  try {
+    await navigator.clipboard.writeText(issuedInvite.link);
+    el("copy-invite").textContent = "Copied";
+  } catch {
+    setNotice("Clipboard blocked by browser.", true);
+  }
+};
+
+el("copy-mint-token").onclick = async () => {
+  if (!issuedMint) return;
+  try {
+    await navigator.clipboard.writeText(issuedMint.token);
+    el("copy-mint-token").textContent = "Copied";
+  } catch {
+    setNotice("Clipboard blocked by browser.", true);
+  }
+};
+
+el("copy-mcp-url").onclick = async () => {
+  if (!issuedMint) return;
+  try {
+    await navigator.clipboard.writeText(issuedMint.mcp_url);
+    el("copy-mcp-url").textContent = "Copied URL";
+  } catch {
+    setNotice("Clipboard blocked by browser.", true);
+  }
+};
+
+el("hide-invite").onclick = hideInvite;
+el("hide-mint").onclick = hideMint;
+el("refresh").onclick = refresh;
+
+refresh();
