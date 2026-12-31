@@ -9,6 +9,7 @@ export const LIMITS = {
   MAX_LOCAL_AGENTS: 200,
   MAX_OPEN_RECIPIENT: 100,
   MAX_OPEN_SENDER: 20,
+  MAX_REVIEW_PER_SENDER: 10,
   MAX_SENDER_PER_MIN: 30,
   MAX_SENDER_PER_DAY: 500,
   INVITE_TTL_SECONDS: 900,
@@ -70,11 +71,75 @@ export function isValidId(id) {
 }
 
 export function isValidTaskId(id) {
-  return typeof id === "string" && /^[0-9a-f]{12,32}$/.test(id);
+  return (
+    typeof id === "string" &&
+    (/^[0-9a-f]{12,32}$/.test(id) ||
+      /^act_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id))
+  );
+}
+
+export function isValidActionId(id) {
+  return (
+    typeof id === "string" &&
+    /^act_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)
+  );
+}
+
+export function isValidDigest(d) {
+  return typeof d === "string" && /^[0-9a-f]{64}$/.test(d);
+}
+
+export function isValidEnvelopeId(id) {
+  return typeof id === "string" && id.length >= 1 && id.length <= 220 && /^[ -~]+$/.test(id);
 }
 
 export function isValidScope(scope) {
   return scope === "send" || scope === "receive" || scope === "exchange";
+}
+
+const TRUST_RUNG_ORDER = ["ask_first", "wait_then_act", "act_and_report", "auto"];
+
+export function isValidTrustMode(mode) {
+  return typeof mode === "string" && TRUST_RUNG_ORDER.includes(mode);
+}
+
+export function isValidCeilingRung(rung) {
+  return rung === "forbid" || isValidTrustMode(rung);
+}
+
+export function normalizeTrustPolicy(
+  { trust_mode, ceiling_rung, allow_local_ingress },
+  defaults = { trust_mode: "auto", ceiling_rung: "auto", allow_local_ingress: false }
+) {
+  const allowLocal =
+    allow_local_ingress === undefined ? Boolean(defaults.allow_local_ingress) : allow_local_ingress;
+  if (typeof allowLocal !== "boolean") return null;
+
+  // Guardrail: enabling local swarm ingress without an explicit trust policy defaults to ask_first -> wait_then_act.
+  const defaultMode =
+    allowLocal && trust_mode === undefined && ceiling_rung === undefined && defaults.trust_mode === "auto"
+      ? "ask_first"
+      : defaults.trust_mode;
+  const defaultCeiling =
+    allowLocal && trust_mode === undefined && ceiling_rung === undefined && defaults.ceiling_rung === "auto"
+      ? "wait_then_act"
+      : defaults.ceiling_rung;
+
+  let mode = trust_mode === undefined ? defaultMode : trust_mode;
+  let ceiling = ceiling_rung === undefined ? defaultCeiling : ceiling_rung;
+  if (!isValidTrustMode(mode) || !isValidCeilingRung(ceiling)) return null;
+
+  if (ceiling === "forbid") {
+    mode = "ask_first";
+  } else if (TRUST_RUNG_ORDER.indexOf(mode) > TRUST_RUNG_ORDER.indexOf(ceiling)) {
+    return null;
+  }
+
+  return {
+    trustMode: mode,
+    ceilingRung: ceiling,
+    allowLocalIngress: allowLocal ? 1 : 0,
+  };
 }
 
 export function isValidDescription(desc, { allowEmpty = false } = {}) {

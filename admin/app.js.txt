@@ -8,8 +8,18 @@ let currentTasks = [];
 let auditEvents = [];
 let auditNextBefore = null;
 let auditLoaded = false;
+let reviewData = null;
+let reviewLoaded = false;
 let editingAgentId = null;
-let activeTab = location.hash === "#agents" ? "agents" : location.hash === "#audit" ? "audit" : "messages";
+let revokedExpanded = false;
+let activeTab =
+  location.hash === "#review"
+    ? "review"
+    : location.hash === "#agents"
+    ? "agents"
+    : location.hash === "#audit"
+    ? "audit"
+    : "messages";
 let selectedChannel = "all";
 
 // Posts (task.id + ":ask" / ":reply") and payload drawers the operator opened.
@@ -27,6 +37,45 @@ const SCOPE_LABELS = {
   receive: "Agent replies only",
   send: "Agent asks only",
 };
+
+const RUNG_LABELS = {
+  forbid: "Blocked",
+  ask_first: "Ask First",
+  wait_then_act: "Wait, Then Act",
+  act_and_report: "Act & Report",
+  auto: "Direct (Auto)",
+};
+
+const TRUST_PRESETS = [
+  ["ask_first:ask_first", "Strict: Always Ask First"],
+  ["ask_first:wait_then_act", "Progressive: Ask First → Wait 15m"],
+  ["ask_first:act_and_report", "Progressive: Ask First → Act & Report"],
+  ["auto:auto", "Trusted: Direct (Auto)"],
+  ["ask_first:forbid", "Blocked (Outbound forbidden)"],
+];
+
+function parseTrustPreset(val) {
+  const [trust_mode = "ask_first", ceiling_rung = "ask_first"] = String(val || "").split(":");
+  return { trust_mode, ceiling_rung };
+}
+
+function trustPresetValue(agent) {
+  const mode = agent.trust_mode || "auto";
+  const ceil = agent.ceiling_rung || "auto";
+  if (ceil === "forbid") return "ask_first:forbid";
+  const key = `${mode}:${ceil}`;
+  if (TRUST_PRESETS.some(([k]) => k === key)) return key;
+  return ceil === "auto" ? "auto:auto" : `ask_first:${ceil}`;
+}
+
+function formatTrustBadge(trustMode, ceilingRung) {
+  const mode = trustMode || "auto";
+  const ceil = ceilingRung || "auto";
+  if (ceil === "forbid") return { text: "Outbound blocked", cls: "warn" };
+  if (mode === "auto" && ceil === "auto") return { text: "Direct", cls: "" };
+  if (mode === ceil) return { text: RUNG_LABELS[mode] || mode, cls: "pending" };
+  return { text: `${RUNG_LABELS[mode] || mode} → ${RUNG_LABELS[ceil] || ceil}`, cls: "pending" };
+}
 
 const PAYLOAD_KEYS = ["text", "request", "message", "prompt", "query"];
 const RESULT_KEYS = ["reply", "text", "summary", "answer", "message", "error"];
@@ -604,6 +653,7 @@ function switchTab(tab) {
   activeTab = tab;
   const views = [
     ["messages", "tab-messages", "view-messages"],
+    ["review", "tab-review", "view-review"],
     ["agents", "tab-agents", "view-agents"],
     ["audit", "tab-audit", "view-audit"],
   ];
@@ -614,6 +664,7 @@ function switchTab(tab) {
     el(tabId).setAttribute("aria-selected", String(on));
   }
   history.replaceState(null, "", "#" + tab);
+  if (tab === "review" && !reviewLoaded) refreshReview();
   if (tab === "audit" && !auditLoaded) refreshAudit();
 }
 
@@ -1066,7 +1117,11 @@ function renderInvites(invites) {
     const info = make("div", "row-info");
     const meta = make("div", "meta");
     const expires = make("span", "", `expires ${fmtTime(inv.expires_at)}`);
-    meta.append(badge("Invited", "pending"), badge(formatScope(inv.scope, inv.target_name)), expires);
+    const tb = formatTrustBadge(inv.trust_mode, inv.ceiling_rung);
+    meta.append(badge("Invited", "pending"), badge(formatScope(inv.scope, inv.target_name)));
+    if (tb.text !== "Direct") meta.append(badge(tb.text, tb.cls));
+    if (inv.allow_local_ingress) meta.append(badge("Local swarm", "swarm"));
+    meta.append(expires);
     info.append(make("strong", "row-title", `Invite ${inv.id.slice(0, 8)}`), meta);
 
     const btn = makeButton("secondary", "Cancel", async () => {
@@ -1114,8 +1169,28 @@ function makeEditPanel(agent) {
   }
   targetLbl.append(targetSel);
   targetLbl.hidden = scopeSel.value !== "send";
+
+  const trustLbl = make("label", "", "Trust policy");
+  const trustSel = document.createElement("select");
+  trustSel.dataset.key = "trust:" + agent.id;
+  for (const [val, label] of TRUST_PRESETS) {
+    const opt = make("option", "", label);
+    opt.value = val;
+    trustSel.append(opt);
+  }
+  trustSel.value = trustPresetValue(agent);
+  trustLbl.append(trustSel);
+
+  const localLbl = make("label", "check-row edit-check");
+  const localChk = document.createElement("input");
+  localChk.type = "checkbox";
+  localChk.checked = Boolean(agent.allow_local_ingress);
+  localLbl.append(localChk, make("span", "", "Allow messaging local swarm (gated by trust)"));
+  localLbl.hidden = agent.enrollment === "register" || scopeSel.value === "receive";
+
   scopeSel.onchange = () => {
     targetLbl.hidden = scopeSel.value !== "send";
+    localLbl.hidden = agent.enrollment === "register" || scopeSel.value === "receive";
   };
 
   const saveBtn = makeButton("", "Save", async () => {
@@ -1125,9 +1200,14 @@ function makeEditPanel(agent) {
       setNotice("Select an active receiving target for Agent asks only.", true);
       return;
     }
+    const { trust_mode, ceiling_rung } = parseTrustPreset(trustSel.value);
+    const allow_local_ingress = agent.enrollment === "register" ? false : Boolean(localChk.checked);
     const warnings = [];
     if (nextScope === "exchange" && agent.scope !== "exchange") {
       warnings.push("This widens permissions to Bi-directional (can both send and receive tasks).");
+    }
+    if (allow_local_ingress && !agent.allow_local_ingress) {
+      warnings.push("This allows the external agent to address local swarm sessions under its trust policy.");
     }
     if (nextScope === "send" && agent.open_inbox > 0) {
       warnings.push(`${agent.open_inbox} open inbox task(s) addressed to ${agent.name} will be failed.`);
@@ -1136,7 +1216,7 @@ function makeEditPanel(agent) {
       warnings.push(`Pending outbound tasks sent by ${agent.name} outside the new scope will be cancelled.`);
     }
     const confirmMsg =
-      `Change '${agent.name}' from ${SCOPE_LABELS[agent.scope]} to ${SCOPE_LABELS[nextScope]}?` +
+      `Update '${agent.name}' (${SCOPE_LABELS[nextScope]}, ${formatTrustBadge(trust_mode, ceiling_rung).text})?` +
       (warnings.length ? "\n\n" + warnings.join("\n") : "");
     if (!confirm(confirmMsg)) return;
 
@@ -1146,9 +1226,12 @@ function makeEditPanel(agent) {
         id: agent.id,
         scope: nextScope,
         target_agent_id: nextTarget,
+        trust_mode,
+        ceiling_rung,
+        allow_local_ingress,
       });
       editingAgentId = null;
-      setNotice(`Updated permission for ${agent.name} to ${SCOPE_LABELS[nextScope]}.`);
+      setNotice(`Updated access and trust policy for ${agent.name}.`);
       await refresh();
     } catch (e) {
       setNotice("Could not update permission: " + e.message, true);
@@ -1162,7 +1245,7 @@ function makeEditPanel(agent) {
 
   const actions = make("div", "actions");
   actions.append(saveBtn, cancelBtn);
-  panel.append(scopeLbl, targetLbl, actions);
+  panel.append(scopeLbl, targetLbl, trustLbl, localLbl, actions);
   return panel;
 }
 
@@ -1217,47 +1300,375 @@ function makeAgentActions(agent) {
   return actions;
 }
 
+function buildAgentRow(agent, { allowActions = true } = {}) {
+  const isInactive = agent.state === "revoked" || agent.state === "expired";
+  const li = make("li", isInactive ? agent.state : "");
+  const info = make("div", "row-info");
+  const title = make("div", "row-head");
+  title.append(make("strong", "row-title", agent.name), badge(capitalize(agent.state), agent.state));
+  info.append(title);
+
+  if (agent.description) {
+    const text = agent.enrollment !== "mint" ? `Self-reported: ${agent.description}` : agent.description;
+    info.append(make("p", "desc", text));
+  }
+
+  const meta = make("div", "meta");
+  const tb = formatTrustBadge(agent.trust_mode, agent.ceiling_rung);
+  meta.append(badge(formatScope(agent.scope, agent.target_name)), badge(agent.enrollment));
+  if (tb.text !== "Direct") meta.append(badge(tb.text, tb.cls));
+  if (agent.allow_local_ingress) meta.append(badge("Local swarm", "swarm"));
+  if (agent.target_orphaned) meta.append(badge("Orphaned target", "warn"));
+  if (agent.state === "revoked" && agent.revoked_at) {
+    const rev = make("span", "", `revoked ${fmtAgo(agent.revoked_at)}`);
+    rev.title = fmtTime(agent.revoked_at);
+    meta.append(rev);
+  } else if (agent.state === "expired" && agent.expires_at) {
+    const exp = make("span", "", `expired ${fmtAgo(agent.expires_at)}`);
+    exp.title = fmtTime(agent.expires_at);
+    meta.append(exp);
+  }
+  const seen = make("span", "", agent.last_seen_at ? `last seen ${fmtAgo(agent.last_seen_at)}` : "never seen");
+  if (agent.last_seen_at) seen.title = fmtTime(agent.last_seen_at);
+  meta.append(
+    seen,
+    make("span", "", `inbox ${agent.open_inbox || 0}`),
+    make("span", "", `sent ${agent.open_sent || 0}`),
+    make("span", "", `id ${agent.id.slice(0, 8)}`)
+  );
+  if (agent.expires_at && !isInactive) {
+    meta.append(make("span", "", `expires ${fmtTime(agent.expires_at)}`));
+  }
+  info.append(meta);
+
+  if (agent.state === "active" && editingAgentId === agent.id) info.append(makeEditPanel(agent));
+  li.append(makeAvatar(agent.name), info);
+  if (allowActions && agent.state !== "revoked") li.append(makeAgentActions(agent));
+  return li;
+}
+
 function renderAgents(agents) {
   const box = el("agents");
   if (!agents.length) {
     box.replaceChildren(make("p", "empty", "No agents registered yet. Create an invite link to connect the first one."));
     return;
   }
-  const ul = make("ul", "list");
-  for (const agent of agents) {
-    const li = make("li", agent.state === "revoked" ? "revoked" : "");
-    const info = make("div", "row-info");
-    const title = make("div", "row-head");
-    title.append(make("strong", "row-title", agent.name), badge(capitalize(agent.state), agent.state));
-    info.append(title);
 
-    if (agent.description) {
-      const text = agent.enrollment !== "mint" ? `Self-reported: ${agent.description}` : agent.description;
-      info.append(make("p", "desc", text));
-    }
+  const prevActiveScroll = box.querySelector('[data-pane="active"]')?.scrollTop || 0;
+  const prevRevokedScroll = box.querySelector('[data-pane="revoked"]')?.scrollTop || 0;
 
-    const meta = make("div", "meta");
-    meta.append(badge(formatScope(agent.scope, agent.target_name)), badge(agent.enrollment));
-    if (agent.target_orphaned) meta.append(badge("Orphaned target", "warn"));
-    const seen = make("span", "", agent.last_seen_at ? `last seen ${fmtAgo(agent.last_seen_at)}` : "never seen");
-    if (agent.last_seen_at) seen.title = fmtTime(agent.last_seen_at);
-    meta.append(
-      seen,
-      make("span", "", `inbox ${agent.open_inbox || 0}`),
-      make("span", "", `sent ${agent.open_sent || 0}`),
-      make("span", "", `id ${agent.id.slice(0, 8)}`)
+  const activeAgents = agents.filter((a) => a.state === "active" || a.state === "pending");
+  const inactiveAgents = agents
+    .filter((a) => a.state === "revoked" || a.state === "expired")
+    .sort(
+      (a, b) =>
+        (b.revoked_at ?? b.expires_at ?? b.created_at ?? 0) -
+        (a.revoked_at ?? a.expires_at ?? a.created_at ?? 0)
     );
-    if (agent.expires_at && agent.state !== "revoked") {
-      meta.append(make("span", "", `expires ${fmtTime(agent.expires_at)}`));
-    }
-    info.append(meta);
 
-    if (agent.state === "active" && editingAgentId === agent.id) info.append(makeEditPanel(agent));
-    li.append(makeAvatar(agent.name), info);
-    if (agent.state !== "revoked") li.append(makeAgentActions(agent));
-    ul.append(li);
+  const nodes = [];
+
+  if (activeAgents.length) {
+    const activePane = make("div", "agents-scroll active-pane");
+    activePane.dataset.pane = "active";
+    activePane.setAttribute("role", "region");
+    activePane.setAttribute("aria-label", "Active and pending agents");
+    const ul = make("ul", "list");
+    for (const agent of activeAgents) ul.append(buildAgentRow(agent));
+    activePane.append(ul);
+    nodes.push(activePane);
+  } else {
+    nodes.push(make("p", "empty", "No active agents right now."));
   }
-  replaceKeepingFocus(box, ul);
+
+  if (inactiveAgents.length) {
+    const section = make("section", "agents-section-revoked");
+    const head = make("div", "revoked-head");
+    const titleWrap = make("div", "revoked-title");
+    titleWrap.append(
+      make("span", "", "Revoked & expired"),
+      badge(String(inactiveAgents.length), "cancelled")
+    );
+    head.append(titleWrap);
+
+    if (revokedExpanded) {
+      const lessBtn = makeButton("secondary revoked-toggle-btn", "Show less", () => {
+        revokedExpanded = false;
+        renderAgents(currentState.agents);
+      });
+      lessBtn.dataset.key = "revoked-toggle";
+      head.append(lessBtn);
+      section.append(head);
+
+      const revPane = make("div", "agents-scroll revoked-pane");
+      revPane.dataset.pane = "revoked";
+      revPane.setAttribute("role", "region");
+      revPane.setAttribute("aria-label", "Revoked and expired agents");
+      const ul = make("ul", "list");
+      for (const agent of inactiveAgents) ul.append(buildAgentRow(agent));
+      revPane.append(ul);
+
+      const bottomEdge = makeButton("revoked-edge collapse", "Show less", () => {
+        revokedExpanded = false;
+        renderAgents(currentState.agents);
+      });
+      section.append(revPane, bottomEdge);
+    } else {
+      section.append(head);
+      const preview = make("div", "revoked-preview");
+      const fadeWrap = make("div", "revoked-fade");
+      fadeWrap.setAttribute("aria-hidden", "true");
+      const ul = make("ul", "list");
+      ul.append(buildAgentRow(inactiveAgents[0], { allowActions: false }));
+      fadeWrap.append(ul);
+
+      const extraCount = inactiveAgents.length - 1;
+      const edgeLabel = extraCount > 0 ? `Show more (+${extraCount} older)` : "Show more";
+      const edgeBtn = makeButton("revoked-edge", edgeLabel, () => {
+        revokedExpanded = true;
+        renderAgents(currentState.agents);
+      });
+      edgeBtn.dataset.key = "revoked-toggle";
+      edgeBtn.setAttribute(
+        "aria-label",
+        `Show all ${inactiveAgents.length} revoked or expired agent${inactiveAgents.length === 1 ? "" : "s"}`
+      );
+      preview.append(fadeWrap, edgeBtn);
+      section.append(preview);
+    }
+    nodes.push(section);
+  }
+
+  replaceKeepingFocus(box, ...nodes);
+
+  const nextActivePane = box.querySelector('[data-pane="active"]');
+  if (nextActivePane && prevActiveScroll) nextActivePane.scrollTop = prevActiveScroll;
+  const nextRevokedPane = box.querySelector('[data-pane="revoked"]');
+  if (nextRevokedPane && prevRevokedScroll) nextRevokedPane.scrollTop = prevRevokedScroll;
+}
+
+/* ---------- Review Queue & Progressive Trust Envelopes ---------- */
+
+function fmtCountdown(ms) {
+  if (!ms) return "";
+  const diffSec = Math.ceil((ms - Date.now()) / 1000);
+  if (diffSec <= 0) return "releasing soon";
+  if (diffSec < 60) return `releases in ${diffSec}s`;
+  return `releases in ${Math.ceil(diffSec / 60)}m`;
+}
+
+function renderReviewQueue() {
+  const heldBox = el("review-held");
+  const envBox = el("review-envelopes");
+  const recentBox = el("review-recent");
+  if (!reviewData) return;
+
+  const held = reviewData.held_actions || [];
+  if (!held.length) {
+    heldBox.replaceChildren(make("p", "empty", "No messages waiting in the review queue."));
+  } else {
+    const ul = make("ul", "audit-list");
+    for (const a of held) {
+      const facts = a.spec?.facts || {};
+      const payloadSpec = a.spec?.payload || {};
+      const sender = facts.senderName || a.spec?.caller?.actor || "unknown";
+      const recipient = facts.recipientName || payloadSpec.to || "unknown";
+      const kind = facts.kind || payloadSpec.kind || "message";
+      const isWait = a.supervisionRung === "wait_then_act";
+
+      const li = make("li", "review-card");
+      const head = make("div", "review-head");
+      head.append(
+        makeAvatar(sender, "small"),
+        make("strong", "row-title", `${sender} → ${recipient}`),
+        badge(kind, "kind"),
+        badge(
+          isWait ? `Wait, Then Act · ${fmtCountdown(a.eligibleAfter)}` : RUNG_LABELS[a.supervisionRung] || a.supervisionRung,
+          "pending"
+        )
+      );
+      if (facts.targetZone === "local_swarm") head.append(badge("Local swarm", "swarm"));
+      head.append(make("span", "audit-time", fmtIso(new Date(a.createdAt).toISOString())));
+
+      const prose = extractProse(payloadSpec.payload, PAYLOAD_KEYS);
+      const bodyWrap = make("div", "review-body");
+      bodyWrap.append(prose.isJson ? make("pre", "raw-pre", prose.text) : renderMarkdown(prose.text));
+      bodyWrap.append(makeRawDetails("review:" + a.id, "Raw JSON & digest", { digest: a.spec.digest, payload: payloadSpec.payload }));
+
+      const foot = make("div", "review-foot");
+      const meta = make("div", "audit-meta");
+      meta.append(
+        make("span", "audit-kv", `id=${a.id.slice(0, 12)}`),
+        make("span", "audit-kv", `sha256=${(a.spec?.digest || "").slice(0, 12)}`),
+        make("span", "audit-kv", `rule=${a.spec?.ruleId || ""}`)
+      );
+
+      const actions = make("div", "actions");
+      const approveBtn = makeButton("", "Approve & Deliver", async () => {
+        approveBtn.disabled = true;
+        try {
+          await apiPost("/api/review/approve", { id: a.id, expected_digest: a.spec.digest });
+          setNotice(`Approved ${sender} → ${recipient} [${kind}].`);
+          await refresh();
+        } catch (e) {
+          setNotice("Approve failed: " + e.message, true);
+          approveBtn.disabled = false;
+        }
+      });
+
+      const stopLabel = isWait ? "Veto & Step Down" : "Reject";
+      const stopBtn = makeButton("danger", stopLabel, async () => {
+        const reason = prompt(`${stopLabel} message from '${sender}'? Optional reason:`, isWait ? "vetoed" : "rejected");
+        if (reason === null) return;
+        stopBtn.disabled = true;
+        try {
+          const ep = isWait ? "/api/review/veto" : "/api/review/reject";
+          await apiPost(ep, { id: a.id, reason: reason.trim() || (isWait ? "vetoed" : "rejected") });
+          setNotice(`${isWait ? "Vetoed" : "Rejected"} message and stepped down ${sender} [${kind}].`);
+          await refresh();
+        } catch (e) {
+          setNotice("Action failed: " + e.message, true);
+          stopBtn.disabled = false;
+        }
+      });
+
+      const revokeBtn = makeButton("quiet", "Revoke sender", async () => {
+        if (!confirm(`Revoke '${sender}'? Its token stops working and all held/pending messages are cancelled.`)) return;
+        try {
+          await apiPost("/api/revoke", { id: a.spec.caller.actor });
+          setNotice(`Revoked ${sender}.`);
+          await refresh();
+        } catch (e) {
+          setNotice("Revoke failed: " + e.message, true);
+        }
+      });
+
+      actions.append(approveBtn, stopBtn, revokeBtn);
+      foot.append(meta, actions);
+      li.append(head, bodyWrap, foot);
+      ul.append(li);
+    }
+    heldBox.replaceChildren(ul);
+  }
+
+  const envelopes = reviewData.envelopes || [];
+  if (!envelopes.length) {
+    envBox.replaceChildren(make("p", "empty", "No progressive trust envelopes created yet. Envelopes appear per (agent, kind) when a supervised agent sends a message."));
+  } else {
+    const ul = make("ul", "audit-list");
+    for (const env of envelopes) {
+      const li = make("li", "audit-row");
+      const head = make("div", "audit-head");
+      const scopeLabel = env.scopeKey || env.ruleId;
+      const stateCls = env.state === "blocked" ? "revoked" : env.state === "suspended" ? "pending" : "active";
+      head.append(
+        make("strong", "row-title", env.agent_name || env.actor.slice(0, 8)),
+        badge(scopeLabel, "kind"),
+        badge(RUNG_LABELS[env.currentRung] || env.currentRung, env.currentRung === "ask_first" ? "pending" : "done"),
+        badge(capitalize(env.state), stateCls)
+      );
+      if (env.agent_ceiling_rung) {
+        head.append(make("span", "audit-kv", `ceiling=${RUNG_LABELS[env.agent_ceiling_rung] || env.agent_ceiling_rung}`));
+      }
+      head.append(make("span", "audit-kv", `streak=${env.cleanStreak || 0}`));
+
+      const actions = make("div", "actions review-env-actions");
+      if (env.state === "active" && env.promotionCandidate) {
+        const nextLabel = RUNG_LABELS[env.promotionCandidate.nextRung] || env.promotionCandidate.nextRung;
+        const gradBtn = makeButton("", `Graduate → ${nextLabel}`, async () => {
+          if (!confirm(`Graduate '${env.agent_name}' on '${scopeLabel}' from ${RUNG_LABELS[env.currentRung]} to ${nextLabel}?`)) return;
+          try {
+            await apiPost("/api/trust/graduate", { envelope_id: env.id });
+            setNotice(`Graduated ${env.agent_name} (${scopeLabel}) to ${nextLabel}.`);
+            await refresh();
+          } catch (e) {
+            setNotice("Graduation failed: " + e.message, true);
+          }
+        });
+        actions.append(gradBtn);
+      } else if (env.state === "suspended" && env.restoreCandidate) {
+        const restoreBtn = makeButton("", `Restore → ${RUNG_LABELS[env.restoreCandidate.targetRung] || env.restoreCandidate.targetRung}`, async () => {
+          try {
+            await apiPost("/api/trust/graduate", { envelope_id: env.id });
+            setNotice(`Restored ${env.agent_name} (${scopeLabel}).`);
+            await refresh();
+          } catch (e) {
+            setNotice("Restore failed: " + e.message, true);
+          }
+        });
+        actions.append(restoreBtn);
+      }
+
+      if (env.state === "active" && env.currentRung !== "ask_first") {
+        actions.append(
+          makeButton("secondary", "Step Down", async () => {
+            if (!confirm(`Step down '${env.agent_name}' (${scopeLabel}) to Ask First?`)) return;
+            try {
+              await apiPost("/api/trust/step-down", { envelope_id: env.id });
+              setNotice(`Stepped down ${env.agent_name} (${scopeLabel}) to Ask First.`);
+              await refresh();
+            } catch (e) {
+              setNotice("Step down failed: " + e.message, true);
+            }
+          })
+        );
+      }
+
+      const isBlocked = env.state === "blocked";
+      actions.append(
+        makeButton(isBlocked ? "secondary" : "danger", isBlocked ? "Unblock kind" : "Block kind", async () => {
+          const msg = isBlocked
+            ? `Unblock '${env.agent_name}' for '${scopeLabel}' (resets to Ask First)?`
+            : `Block '${env.agent_name}' from sending '${scopeLabel}'? Any held messages for this kind will be cancelled.`;
+          if (!confirm(msg)) return;
+          try {
+            await apiPost("/api/trust/block", { envelope_id: env.id, blocked: !isBlocked });
+            setNotice(`${isBlocked ? "Unblocked" : "Blocked"} ${env.agent_name} (${scopeLabel}).`);
+            await refresh();
+          } catch (e) {
+            setNotice("Update failed: " + e.message, true);
+          }
+        })
+      );
+
+      li.append(head, actions);
+      ul.append(li);
+    }
+    envBox.replaceChildren(ul);
+  }
+
+  const recent = reviewData.recent_actions || [];
+  if (!recent.length) {
+    recentBox.replaceChildren(make("p", "empty", "No recent review decisions."));
+  } else {
+    const ul = make("ul", "audit-list");
+    for (const a of recent) {
+      const facts = a.spec?.facts || {};
+      const li = make("li", "audit-row");
+      const head = make("div", "audit-head");
+      const cls = a.status === "completed" ? "done" : a.status === "rejected" || a.status === "vetoed" || a.status === "failed" ? "failed" : "cancelled";
+      head.append(
+        make("span", "audit-event", `${facts.senderName || a.spec?.caller?.actor} → ${facts.recipientName || ""}`),
+        badge(facts.kind || "", "kind"),
+        badge(capitalize(a.status), cls),
+        a.verification?.status ? badge(`verify: ${a.verification.status}`) : make("span", "", ""),
+        make("span", "audit-time", fmtIso(new Date(a.updatedAt).toISOString()))
+      );
+      li.append(head);
+      ul.append(li);
+    }
+    recentBox.replaceChildren(ul);
+  }
+}
+
+async function refreshReview() {
+  try {
+    reviewData = await apiGet("/api/review");
+    reviewLoaded = true;
+    renderReviewQueue();
+  } catch (e) {
+    setNotice("Could not load review queue: " + e.message, true);
+  }
 }
 
 /* ---------- Audit Log ---------- */
@@ -1321,12 +1732,52 @@ async function refreshState() {
   el("owner").textContent = state.owner || "";
   el("endpoint").textContent = `MCP Endpoint: ${state.mcp_url}`;
 
+  const repoHref = state.repo_url ? safeUrl(state.repo_url) : null;
+  const sha = typeof state.build_sha === "string" && /^[0-9a-zA-Z._-]{1,40}$/.test(state.build_sha) ? state.build_sha : null;
+  const commitHref = repoHref && sha && /^[0-9a-f]{7,40}$/i.test(sha)
+    ? safeUrl(repoHref.replace(/\/+$/, "") + "/commit/" + sha)
+    : null;
+  for (const [nodeId, prefix] of [["build-info", null], ["build-footer", "Deployed build: "]]) {
+    const node = el(nodeId);
+    if (!node) continue;
+    if (repoHref || sha) {
+      const parts = [];
+      if (prefix) parts.push(document.createTextNode(prefix));
+      if (repoHref) {
+        const repoLink = makeLink(repoHref);
+        repoLink.textContent = "GitHub";
+        parts.push(repoLink);
+      }
+      if (sha) {
+        if (commitHref) {
+          const shaLink = makeLink(commitHref);
+          shaLink.className = "build-sha";
+          shaLink.textContent = sha;
+          parts.push(shaLink);
+        } else {
+          parts.push(make("span", "build-sha", sha));
+        }
+      }
+      node.replaceChildren(...parts);
+      node.hidden = false;
+    } else {
+      node.hidden = true;
+    }
+  }
+
   const counts = state.task_counts || { total_tasks: 0, open_tasks: 0 };
   const msgPill = el("tab-messages-count");
   msgPill.textContent = String(counts.open_tasks || counts.total_tasks);
   msgPill.className = counts.open_tasks ? "tab-pill open" : "tab-pill";
   msgPill.title = counts.open_tasks ? `${counts.open_tasks} open` : plural(counts.total_tasks, "message");
   msgPill.hidden = counts.total_tasks === 0;
+
+  const revCounts = state.review_counts || { held: 0, promotions_ready: 0 };
+  const revTotal = (revCounts.held || 0) + (revCounts.promotions_ready || 0);
+  const revPill = el("tab-review-count");
+  revPill.textContent = String(revTotal);
+  revPill.title = `${revCounts.held || 0} held, ${revCounts.promotions_ready || 0} ready to graduate`;
+  revPill.hidden = revTotal === 0;
 
   const activeAgents = state.agents.filter((a) => a.state === "active").length;
   const agPill = el("tab-agents-count");
@@ -1377,6 +1828,9 @@ async function refresh() {
     setNotice("Messages failed to load (Agents tab still usable): " + e.message, true);
   }
 
+  if (activeTab === "review") {
+    await refreshReview();
+  }
   if (activeTab === "audit") {
     await refreshAudit(false);
   }
@@ -1393,8 +1847,10 @@ function rerenderMessages() {
 }
 
 el("tab-messages").onclick = () => switchTab("messages");
+el("tab-review").onclick = () => switchTab("review");
 el("tab-agents").onclick = () => switchTab("agents");
 el("tab-audit").onclick = () => switchTab("audit");
+el("review-refresh").onclick = () => refreshReview();
 el("audit-refresh").onclick = () => refreshAudit(false);
 el("audit-load-more").onclick = () => refreshAudit(true);
 el("hide-rotated").onclick = () => {
@@ -1439,15 +1895,19 @@ new ResizeObserver(() => {
 }).observe(el("chat-feed"));
 
 el("invite-scope").onchange = () => {
-  const isSend = el("invite-scope").value === "send";
+  const scope = el("invite-scope").value;
+  const isSend = scope === "send";
   el("invite-target-wrap").hidden = !isSend;
   el("invite-target").required = isSend;
+  el("invite-local-wrap").hidden = scope === "receive";
 };
 
 el("mint-scope").onchange = () => {
-  const isSend = el("mint-scope").value === "send";
+  const scope = el("mint-scope").value;
+  const isSend = scope === "send";
   el("mint-target-wrap").hidden = !isSend;
   el("mint-target").required = isSend;
+  el("mint-local-wrap").hidden = scope === "receive";
 };
 
 el("filter-status").onchange = () => {
@@ -1464,11 +1924,19 @@ el("invite-form").onsubmit = async (event) => {
     setNotice("Select an active receiving target for Agent asks only.", true);
     return;
   }
+  const { trust_mode, ceiling_rung } = parseTrustPreset(el("invite-trust").value);
+  const allow_local_ingress = scope === "receive" ? false : Boolean(el("invite-local").checked);
   el("invite-btn").disabled = true;
   hideInvite();
   setNotice("");
   try {
-    issuedInvite = await apiPost("/api/invite", { scope, target_agent_id: target });
+    issuedInvite = await apiPost("/api/invite", {
+      scope,
+      target_agent_id: target,
+      trust_mode,
+      ceiling_rung,
+      allow_local_ingress,
+    });
     el("invite-expires").textContent = `Private link ready · expires ${fmtTime(issuedInvite.expires_at)}`;
     el("issued-invite").hidden = false;
     setNotice("Invite link created.");
@@ -1489,12 +1957,17 @@ el("mint-form").onsubmit = async (event) => {
     return;
   }
   const ttlRaw = el("mint-ttl").value.trim();
+  const { trust_mode, ceiling_rung } = parseTrustPreset(el("mint-trust").value);
+  const allow_local_ingress = scope === "receive" ? false : Boolean(el("mint-local").checked);
   const body = {
     name: el("mint-name").value.trim(),
     description: el("mint-desc").value.trim(),
     scope,
     target_agent_id: target,
     ttl_days: ttlRaw ? Number(ttlRaw) : null,
+    trust_mode,
+    ceiling_rung,
+    allow_local_ingress,
   };
   el("mint-btn").disabled = true;
   hideMint();

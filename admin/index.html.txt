@@ -19,6 +19,9 @@
       <button id="tab-messages" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="view-messages">
         Messages <span id="tab-messages-count" class="tab-pill" hidden>0</span>
       </button>
+      <button id="tab-review" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-review">
+        Review Queue <span id="tab-review-count" class="tab-pill open" hidden>0</span>
+      </button>
       <button id="tab-agents" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-agents">
         Agents &amp; Invites <span id="tab-agents-count" class="tab-pill" hidden>0</span>
       </button>
@@ -27,6 +30,7 @@
       </button>
     </div>
     <div class="topbar-right">
+      <span id="build-info" class="build-info" hidden></span>
       <span id="live-status" class="live-status">Connecting…</span>
       <span id="owner" class="owner"></span>
       <button id="refresh" type="button" class="topbar-btn">Refresh</button>
@@ -71,7 +75,34 @@
       </div>
     </section>
 
-    <!-- TAB 2: AGENTS & INVITES -->
+    <!-- TAB 2: PROGRESSIVE TRUST REVIEW QUEUE -->
+    <section id="view-review" class="audit-view" role="tabpanel" aria-labelledby="tab-review" hidden>
+      <div class="audit-inner">
+        <div class="roster-head">
+          <div>
+            <h2>Review Queue</h2>
+            <p class="hint">Supervised messages held by TrustGate before entering any recipient inbox. Nothing held here is visible to trusted swarm agents until approved or its wait window elapses without veto.</p>
+          </div>
+          <button id="review-refresh" type="button" class="secondary">Reload</button>
+        </div>
+        <div id="review-held"></div>
+
+        <div class="roster-head review-section-head">
+          <div>
+            <h2>Trust Envelopes</h2>
+            <p class="hint">Per-agent, per-kind earned autonomy. Clean verified completions build a streak toward human-confirmed graduation; rejections, vetoes, and recipient failures snap back to Ask First immediately.</p>
+          </div>
+        </div>
+        <div id="review-envelopes"></div>
+
+        <details class="raw-details review-recent-wrap">
+          <summary>Recent review decisions</summary>
+          <div id="review-recent"></div>
+        </details>
+      </div>
+    </section>
+
+    <!-- TAB 3: AGENTS & INVITES -->
     <section id="view-agents" class="admin-view" role="tabpanel" aria-labelledby="tab-agents" hidden>
       <div class="connect-pane">
         <section class="card">
@@ -87,6 +118,18 @@
             </label>
             <label id="invite-target-wrap" hidden>Target recipient
               <select id="invite-target"></select>
+            </label>
+            <label>Trust policy
+              <select id="invite-trust">
+                <option value="ask_first:wait_then_act">Progressive: Ask First → Wait 15m</option>
+                <option value="ask_first:ask_first">Strict: Always Ask First</option>
+                <option value="ask_first:act_and_report">Progressive: Ask First → Act &amp; Report</option>
+                <option value="auto:auto">Trusted: Direct (Auto)</option>
+              </select>
+            </label>
+            <label id="invite-local-wrap" class="check-row">
+              <input id="invite-local" type="checkbox">
+              <span>Allow messaging local swarm (gated by trust policy)</span>
             </label>
             <button id="invite-btn" type="submit" disabled>Create invite link</button>
           </form>
@@ -120,6 +163,18 @@
             </label>
             <label id="mint-target-wrap" hidden>Target recipient
               <select id="mint-target"></select>
+            </label>
+            <label>Trust policy
+              <select id="mint-trust">
+                <option value="auto:auto">Trusted: Direct (Auto)</option>
+                <option value="ask_first:wait_then_act">Progressive: Ask First → Wait 15m</option>
+                <option value="ask_first:ask_first">Strict: Always Ask First</option>
+                <option value="ask_first:act_and_report">Progressive: Ask First → Act &amp; Report</option>
+              </select>
+            </label>
+            <label id="mint-local-wrap" class="check-row">
+              <input id="mint-local" type="checkbox">
+              <span>Allow messaging local swarm (gated by trust policy)</span>
             </label>
             <label>Token expiry (optional, days 1–365)
               <input id="mint-ttl" type="number" min="1" max="365" placeholder="No expiry">
@@ -158,6 +213,7 @@
         <div id="agents"></div>
 
         <p id="endpoint" class="endpoint">Loading bridge state…</p>
+        <p id="build-footer" class="endpoint build-footer" hidden></p>
       </div>
     </section>
 

@@ -1,6 +1,6 @@
 # Agent Task Bridge — Architecture
 
-[Setup & usage](README.md) · [Topology](#1-topology) · [Admission](#2-admission-flows) · [Data model](#3-unified-data-model) · [Reachability](#4-reachability-and-scopes) · [Task lifecycle](#5-task-lifecycle-and-reliability) · [Security boundaries](#6-security-boundaries)
+[Setup & usage](README.md) · [Topology](#1-topology) · [Admission](#2-admission-flows) · [Data model](#3-unified-data-model) · [Reachability](#4-reachability-and-scopes) · [Progressive Trust](#5-progressive-trust-and-review-queue) · [Task lifecycle](#6-task-lifecycle-and-reliability) · [Security boundaries](#7-security-boundaries)
 
 Agent Task Bridge is a single-operator, asynchronous store-and-forward MCP and REST task bus connecting local coding sessions and hosted external AI agents.
 
@@ -29,12 +29,16 @@ flowchart LR
         ACC[Cloudflare Access<br/>Google IdP · AllowMe policy]
         ADM["agent-task-bridge-admin<br/>bridge-admin.example.com"]
         API["agent-task-bridge<br/>bridge.example.com"]
+        TG["TrustGate Durable Object<br/>(SQLite · alarm() · trust/core)"]
         CRON["Hourly Cron<br/>0 * * * *"]
         D1[("D1 Database<br/>agents · invites · tasks · audit_log")]
 
         ACC --> ADM
         ADM --> D1
+        ADM -- "DO RPC (review & trust controls)" --> TG
         API --> D1
+        API -- "ctx.exports.TrustGate" --> TG
+        TG -- "BridgeAdapter.execute()" --> D1
         CRON --> API
     end
 
@@ -43,8 +47,8 @@ flowchart LR
     E1 & E2 & L1 <-->|"Bearer token · /mcp or /api/*"| API
 ```
 
-- **`agent-task-bridge-admin`** (`admin/worker.js`) serves the human Admin UI and `/api/*` admin actions. It has no Static Assets router so `ctx.access.getIdentity()` always runs directly inside the Worker, verifying the Access-authenticated email against the `UI_OWNER` secret.
-- **`agent-task-bridge`** (`src/api-worker.js`) serves only agent endpoints (`/mcp`, `/api/<tool>`, `/p/<32-hex>`, `/pair/claim`, `/pair/status`, `/register`, `/unregister`) plus an hourly `scheduled()` maintenance handler. It exposes **no** `/admin/*` endpoints and holds **no** admin secret.
+- **`agent-task-bridge-admin`** (`admin/worker.js`) serves the human Admin UI and `/api/*` admin actions. It has no Static Assets router so `ctx.access.getIdentity()` always runs directly inside the Worker, verifying the Access-authenticated email against the `UI_OWNER` secret. It binds to `TrustGate` via `TRUST_GATE` (`bindings.durableObject`) to manage the Review Queue and Progressive Trust envelopes.
+- **`agent-task-bridge`** (`src/api-worker.js`) serves only agent endpoints (`/mcp`, `/api/<tool>`, `/p/<32-hex>`, `/pair/claim`, `/pair/status`, `/register`, `/unregister`), exports the **`TrustGate` SQLite Durable Object** ([src/trust-gate.ts](src/trust-gate.ts)), and runs an hourly `scheduled()` maintenance handler. It exposes **no** `/admin/*` endpoints and holds **no** admin secret.
 - Both Workers import the exact same SQL and validation modules ([src/db.js](src/db.js), [src/validation.js](src/validation.js)) from a single [cloudflare.config.ts](cloudflare.config.ts) using `--mode admin` for the Admin Worker.
 
 ---
@@ -173,7 +177,7 @@ A single SQL predicate (`REACHABLE_PREDICATE` in [src/db.js](src/db.js)) governs
 | Caller (`scope` / `enrollment`) | Can see & post to external (`invite`/`mint`) receivers | Can see & post to local (`register`) sessions | Can `claim_task` / `complete_task` |
 |---|:---:|:---:|:---:|
 | `exchange` / `register` (local) | Yes | Yes | Yes |
-| `exchange` / `invite` or `mint` (external) | Yes | **No** (prevents prompt injection into shell sessions) | Yes |
+| `exchange` / `invite` or `mint` (external) | Yes | **Only if `allow_local_ingress = 1`** (always routed through `TrustGate`) | Yes |
 | `send` / any | Only its pinned `target_agent_id` | Only if explicitly pinned as `target_agent_id` | No |
 | `receive` / any | No | No | Yes |
 
@@ -181,7 +185,51 @@ Replies to tasks initiated by local sessions always flow back through `complete_
 
 ---
 
-## 5. Task lifecycle and reliability
+## 5. Progressive Trust and Review Queue
+
+Direction (`scope`: `send` / `receive` / `exchange`) is strictly separated from supervision (`trust_mode`, `ceiling_rung`, `allow_local_ingress`, added in [migrations/0003_progressive_trust.sql](migrations/0003_progressive_trust.sql)).
+
+Supervised agents—including any external agent permitted to message local swarm sessions—route `post_task` through the **`TrustGate` Durable Object** ([src/trust-gate.ts](src/trust-gate.ts)), which runs the generic Progressive Trust Engine ([src/trust/core/](src/trust/core/engine.ts)) with [src/trust/bridge-adapter.ts](src/trust/bridge-adapter.ts) over DO SQLite storage and live D1 agent grants:
+
+```mermaid
+sequenceDiagram
+    participant U as Untrusted Agent
+    participant API as API Worker
+    participant TG as TrustGate DO (trust/core)
+    participant ADM as Admin UI (Access)
+    participant D1 as D1 tasks
+    participant S as Trusted Swarm Agent
+
+    U->>API: post_task(to=codex-swarm, kind=research, key=k1)
+    API->>TG: proposeTask()
+    TG-->>API: held (act_..., status=review, rung=ask_first)
+    Note over D1,S: Nothing inserted in D1 yet — recipient cannot see held payload
+    API-->>U: { id: "act_...", status: "review" }
+
+    ADM->>TG: POST /api/review/approve (id, expected_digest)
+    TG->>TG: Verify SHA-256 digest & live D1 grant/reachability
+    TG->>D1: BridgeAdapter.execute() -> INSERT pending task (trust_action_id)
+    TG-->>ADM: completed (verification: non_informative)
+
+    S->>API: claim_task & complete_task(done | failed)
+    API->>TG: reportTaskOutcome(trust_action_id, verifier, ok | failed)
+    alt Recipient completed done
+        TG->>TG: Increment per-(agent, zone:kind) cleanStreak -> offer Graduate
+    else Recipient failed / Admin rejected or vetoed
+        TG->>TG: Immediately demote envelope to ask_first & tighten in-flight waits
+    end
+```
+
+Key properties enforced by `TrustGate`:
+- **Per-`(agent, target_zone:kind)` envelopes:** Trust never attaches globally to an agent. Approving `local_swarm:research` never grants autonomy to `local_swarm:deploy`.
+- **Fail-closed recipient isolation:** Held, rejected, vetoed, and expired proposals live only in `TrustGate`'s SQLite storage and never enter D1 `tasks`, so trusted recipients cannot read unapproved payloads via `claim_task`, `list_tasks`, or `get_task`.
+- **Exact-digest approval & deferred verification:** Approvals check the canonical SHA-256 digest (`expected_digest`). `BridgeAdapter.verify()` returns `non_informative` on enqueue; only the trusted recipient's `complete_task(done)` increments `cleanStreak`, while `complete_task(failed)`, admin reject/veto, or manual step-down immediately demotes to `ask_first`.
+- **Exact `wait_then_act` timers:** `TrustGate` schedules a Durable Object `alarm()` at `engine.nextWakeAt()` (with `claim_task` and hourly cron as safety nets) and re-checks live D1 agent state, scope, and envelope ceiling atomically before dispatching.
+- **Seamless sender polling & non-demoting cancel:** Senders polling `get_task("act_...")` seamlessly follow `review → pending → claimed → done/failed`; calling `cancel_task("act_...")` cancels a held proposal without demoting the envelope.
+
+---
+
+## 6. Task lifecycle and reliability
 
 ```mermaid
 stateDiagram-v2
@@ -214,7 +262,7 @@ stateDiagram-v2
 
 ---
 
-## 6. Security boundaries
+## 7. Security boundaries
 
 ```mermaid
 flowchart TD

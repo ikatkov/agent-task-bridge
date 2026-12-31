@@ -444,6 +444,7 @@ def test_core_lifecycle_and_security():
 
             st, _, admin_state = h.admin_get("/api/state")
             assert st == 200 and "tasks" not in admin_state
+            assert admin_state.get("build_sha") and admin_state.get("repo_url", "").startswith("https://")
             s2_row = next(a for a in admin_state["agents"] if a["id"] == send2_id)
             assert s2_row["target_orphaned"] == 1
             assert all(i["id"] != dangling_inv["id"] for i in admin_state["invites"])
@@ -512,9 +513,11 @@ def test_core_lifecycle_and_security():
             # Name is freed because it never activated!
             reused_inv = h.invite("receive")
             _, reused_tok = h.claim_and_activate(reused_inv, "temp_name", "Reused cleanly")
-            # Self-revocation via /unregister works and permanently reserves name!
-            assert h.api_post("/unregister", {"name": "wrong"}, token=reused_tok)[0] == 403
-            assert h.api_post("/unregister", {"name": "temp_name"}, token=reused_tok)[0] == 204
+            # Self-revocation via MCP tool `unregister_self` works, requires exact name, and permanently reserves name!
+            bad_unreg, is_err = h.mcp_call(reused_tok, "unregister_self", name="wrong")
+            assert is_err and bad_unreg["code"] == "self_revocation_only", bad_unreg
+            ok_unreg, is_err = h.mcp_call(reused_tok, "unregister_self", name="temp_name")
+            assert not is_err and ok_unreg == {"revoked": True, "name": "temp_name"}, ok_unreg
             assert h.api_post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, token=reused_tok)[0] == 401
             tomb_inv = h.invite("receive")
             assert h.api_post("/pair/claim", {"id": tomb_inv["id"], "name": "temp_name", "description": "Blocked"}, token=tomb_inv["secret"])[0] == 409

@@ -10,7 +10,8 @@ import { LIMITS, randomHex, sha256Hex } from "./validation.js";
 // - Receive-only callers match nothing.
 // - Send-only callers match only their pinned target_agent_id.
 // - Exchange callers: local ('register') agents can reach all active receivers;
-//   external ('invite'/'mint') agents can only reach external receivers (never local shell sessions).
+//   external ('invite'/'mint') agents can only reach external receivers UNLESS
+//   explicitly granted allow_local_ingress = 1 (which routes through TrustGate).
 export const REACHABLE_PREDICATE = `
   r.state = 'active'
   AND (r.expires_at IS NULL OR r.expires_at > ?1)
@@ -20,7 +21,7 @@ export const REACHABLE_PREDICATE = `
     (?3 = 'send' AND r.id = ?4)
     OR (
       ?3 = 'exchange'
-      AND (?5 = 'register' OR r.enrollment != 'register')
+      AND (?5 = 'register' OR r.enrollment != 'register' OR ?6 = 1)
     )
   )
 `;
@@ -67,6 +68,35 @@ function logAuditMirror(event, actor, subject, detail) {
   } catch {
     // Logging must never break a committed mutation.
   }
+}
+
+export async function recordAuditEvent(db, actor, event, subject = null, detail = null) {
+  const a = requireActor(actor);
+  const now = nowSec();
+  let detailJson = null;
+  if (detail !== null && detail !== undefined) {
+    const raw = JSON.stringify(detail);
+    detailJson = raw.length <= 1024 ? raw : JSON.stringify({ truncated: true });
+  }
+  await db
+    .prepare(
+      `INSERT INTO audit_log (at, actor_type, actor_id, actor_label, event, subject_type, subject_id, subject_label, detail, ip)
+       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)`
+    )
+    .bind(
+      now,
+      a.type,
+      a.id,
+      a.label,
+      event,
+      subject?.type ?? null,
+      subject?.id ?? null,
+      subject?.label ?? null,
+      detailJson,
+      a.ip
+    )
+    .run();
+  logAuditMirror(event, a, subject, detail);
 }
 
 export function formatTask(row, { includePayload = true, includeResult = true } = {}) {
@@ -315,12 +345,16 @@ export async function revokeAllExternalAgents(db, actor) {
     .all();
 
   let revokedCount = 0;
+  const revokedIds = [];
   for (const row of targets.results || []) {
     const res = await revokeAgent(db, row.id, a, now, nowF, { eventName: "agent.emergency_revoked" });
-    if (res) revokedCount++;
+    if (res) {
+      revokedCount++;
+      revokedIds.push(row.id);
+    }
   }
 
-  return { revoked_agents: revokedCount, cancelled_invites: invitesCancelled };
+  return { revoked_agents: revokedCount, revoked_ids: revokedIds, cancelled_invites: invitesCancelled };
 }
 
 export async function runMaintenanceCron(db) {
@@ -456,7 +490,8 @@ export async function authenticateAgent(db, token, { allowPending = false } = {}
   const row = await db
     .prepare(
       `SELECT a.id, a.invite_id, a.name, a.description, a.scope, a.target_agent_id,
-              t.name AS target_name, a.enrollment, a.state, a.expires_at, a.created_at, a.last_seen_at
+              t.name AS target_name, a.enrollment, a.state, a.expires_at, a.created_at, a.last_seen_at,
+              a.trust_mode, a.ceiling_rung, a.allow_local_ingress
        FROM agents a
        LEFT JOIN agents t ON t.id = a.target_agent_id
        WHERE a.token_hash = ?1
@@ -481,7 +516,11 @@ export async function touchLastSeen(db, agent) {
     .run();
 }
 
-export async function createInvite(db, { scope, targetAgentId = null }, actor) {
+export async function createInvite(
+  db,
+  { scope, targetAgentId = null, trustMode = "auto", ceilingRung = "auto", allowLocalIngress = 0 },
+  actor
+) {
   const a = requireActor(actor);
   const now = nowSec();
   await sweepExpired(db, now);
@@ -493,8 +532,10 @@ export async function createInvite(db, { scope, targetAgentId = null }, actor) {
   const [insertRes] = await db.batch([
     db
       .prepare(
-        `INSERT INTO invites (id, secret_hash, scope, target_agent_id, expires_at, created_at)
-         SELECT ?1, ?2, ?3, ?4, ?5, ?6
+        `INSERT INTO invites (
+           id, secret_hash, scope, target_agent_id, trust_mode, ceiling_rung, allow_local_ingress, expires_at, created_at
+         )
+         SELECT ?1, ?2, ?3, ?4, ?8, ?9, ?10, ?5, ?6
          WHERE (SELECT count(*) FROM invites WHERE expires_at > ?6) < ?7
            AND (
              ?3 != 'send'
@@ -505,21 +546,28 @@ export async function createInvite(db, { scope, targetAgentId = null }, actor) {
                  AND t.scope != 'send'
              )
            )
-         RETURNING id, scope, target_agent_id, expires_at, created_at`
+         RETURNING id, scope, target_agent_id, trust_mode, ceiling_rung, allow_local_ingress, expires_at, created_at`
       )
-      .bind(id, secretHash, scope, targetAgentId, expiresAt, now, LIMITS.MAX_INVITES),
+      .bind(id, secretHash, scope, targetAgentId, expiresAt, now, LIMITS.MAX_INVITES, trustMode, ceilingRung, allowLocalIngress),
     db
       .prepare(
         `INSERT INTO audit_log (at, actor_type, actor_id, actor_label, event, subject_type, subject_id, detail)
-         SELECT ?1, ?2, ?3, ?4, 'invite.created', 'invite', ?5, json_object('scope', ?6, 'target_id', ?7)
+         SELECT ?1, ?2, ?3, ?4, 'invite.created', 'invite', ?5,
+           json_object('scope', ?6, 'target_id', ?7, 'trust_mode', ?8, 'ceiling_rung', ?9, 'allow_local_ingress', ?10)
          WHERE EXISTS (SELECT 1 FROM invites WHERE id = ?5)`
       )
-      .bind(now, a.type, a.id, a.label, id, scope, targetAgentId),
+      .bind(now, a.type, a.id, a.label, id, scope, targetAgentId, trustMode, ceilingRung, allowLocalIngress),
   ]);
 
   const inserted = insertRes.results?.[0];
   if (!inserted) return null;
-  logAuditMirror("invite.created", a, { type: "invite", id }, { scope, target_id: targetAgentId });
+  logAuditMirror("invite.created", a, { type: "invite", id }, {
+    scope,
+    target_id: targetAgentId,
+    trust_mode: trustMode,
+    ceiling_rung: ceilingRung,
+    allow_local_ingress: allowLocalIngress,
+  });
   return { ...inserted, secret };
 }
 
@@ -571,10 +619,12 @@ export async function claimInvite(db, { inviteId, secretHash, name, description 
       .prepare(
         `INSERT INTO agents (
            id, invite_id, name, description, scope, target_agent_id,
+           trust_mode, ceiling_rung, allow_local_ingress,
            enrollment, state, token_hash, expires_at, created_at
          )
          SELECT
            ?1, i.id, ?2, ?3, i.scope, i.target_agent_id,
+           i.trust_mode, i.ceiling_rung, i.allow_local_ingress,
            'invite', 'pending', ?4, i.expires_at, ?5
          FROM invites i
          LEFT JOIN agents t ON t.id = i.target_agent_id
@@ -594,7 +644,7 @@ export async function claimInvite(db, { inviteId, secretHash, name, description 
                )
            ) < ?8
          ON CONFLICT DO NOTHING
-         RETURNING id, invite_id, name, description, scope, target_agent_id, enrollment, state, expires_at, created_at`
+         RETURNING id, invite_id, name, description, scope, target_agent_id, trust_mode, ceiling_rung, allow_local_ingress, enrollment, state, expires_at, created_at`
       )
       .bind(agentId, name, description, tokenHash, now, inviteId, secretHash, LIMITS.MAX_EXTERNAL_AGENTS),
     db
@@ -711,7 +761,20 @@ export async function registerLocalAgent(db, { name, description }, actor) {
   return { ...inserted, token };
 }
 
-export async function mintAgent(db, { name, description, scope, targetAgentId = null, ttlSeconds = null }, actor) {
+export async function mintAgent(
+  db,
+  {
+    name,
+    description,
+    scope,
+    targetAgentId = null,
+    ttlSeconds = null,
+    trustMode = "auto",
+    ceilingRung = "auto",
+    allowLocalIngress = 0,
+  },
+  actor
+) {
   const a = requireActor(actor);
   const now = nowSec();
   await sweepExpired(db, now);
@@ -725,9 +788,10 @@ export async function mintAgent(db, { name, description, scope, targetAgentId = 
       .prepare(
         `INSERT INTO agents (
            id, name, description, scope, target_agent_id,
+           trust_mode, ceiling_rung, allow_local_ingress,
            enrollment, state, token_hash, expires_at, created_at
          )
-         SELECT ?1, ?2, ?3, ?4, ?5, 'mint', 'active', ?6, ?7, ?8
+         SELECT ?1, ?2, ?3, ?4, ?5, ?10, ?11, ?12, 'mint', 'active', ?6, ?7, ?8
          WHERE (
            SELECT count(*) FROM agents
            WHERE enrollment IN ('invite', 'mint')
@@ -746,14 +810,34 @@ export async function mintAgent(db, { name, description, scope, targetAgentId = 
            )
          )
          ON CONFLICT DO NOTHING
-         RETURNING id, name, description, scope, target_agent_id, enrollment, state, expires_at, created_at`
+         RETURNING id, name, description, scope, target_agent_id, trust_mode, ceiling_rung, allow_local_ingress, enrollment, state, expires_at, created_at`
       )
-      .bind(agentId, name, description, scope, targetAgentId, tokenHash, expiresAt, now, LIMITS.MAX_EXTERNAL_AGENTS),
+      .bind(
+        agentId,
+        name,
+        description,
+        scope,
+        targetAgentId,
+        tokenHash,
+        expiresAt,
+        now,
+        LIMITS.MAX_EXTERNAL_AGENTS,
+        trustMode,
+        ceilingRung,
+        allowLocalIngress
+      ),
     db
       .prepare(
         `INSERT INTO audit_log (at, actor_type, actor_id, actor_label, event, subject_type, subject_id, subject_label, detail)
          SELECT ?1, ?2, ?3, ?4, 'agent.minted', 'agent', id, name,
-           json_object('scope', scope, 'target_id', target_agent_id, 'expires_at', expires_at)
+           json_object(
+             'scope', scope,
+             'target_id', target_agent_id,
+             'trust_mode', trust_mode,
+             'ceiling_rung', ceiling_rung,
+             'allow_local_ingress', allow_local_ingress,
+             'expires_at', expires_at
+           )
          FROM agents
          WHERE id = ?5`
       )
@@ -762,7 +846,14 @@ export async function mintAgent(db, { name, description, scope, targetAgentId = 
 
   const inserted = insertRes.results?.[0];
   if (!inserted) return null;
-  logAuditMirror("agent.minted", a, { type: "agent", id: inserted.id, label: inserted.name }, { scope, target_id: targetAgentId, expires_at: expiresAt });
+  logAuditMirror("agent.minted", a, { type: "agent", id: inserted.id, label: inserted.name }, {
+    scope,
+    target_id: targetAgentId,
+    trust_mode: trustMode,
+    ceiling_rung: ceilingRung,
+    allow_local_ingress: allowLocalIngress,
+    expires_at: expiresAt,
+  });
   return { ...inserted, token };
 }
 
@@ -813,6 +904,7 @@ export async function listAdminState(db) {
     db
       .prepare(
         `SELECT a.id, a.name, a.description, a.scope, a.target_agent_id,
+                a.trust_mode, a.ceiling_rung, a.allow_local_ingress,
                 t.name AS target_name,
                 CASE WHEN a.scope = 'send' AND (
                        t.id IS NULL OR t.state != 'active' OR t.scope = 'send'
@@ -838,7 +930,9 @@ export async function listAdminState(db) {
       .bind(now, nowF),
     db
       .prepare(
-        `SELECT i.id, i.scope, i.target_agent_id, t.name AS target_name, i.expires_at, i.created_at
+        `SELECT i.id, i.scope, i.target_agent_id, t.name AS target_name,
+                i.trust_mode, i.ceiling_rung, i.allow_local_ingress,
+                i.expires_at, i.created_at
          FROM invites i
          LEFT JOIN agents t ON t.id = i.target_agent_id
          WHERE i.expires_at > ?1
@@ -976,7 +1070,12 @@ export async function adminCancelTask(db, taskId, actor) {
   return cancelled;
 }
 
-export async function updateAgentScope(db, agentId, { scope, targetAgentId = null }, actor) {
+export async function updateAgentScope(
+  db,
+  agentId,
+  { scope, targetAgentId = null, trustMode = null, ceilingRung = null, allowLocalIngress = null },
+  actor
+) {
   const a = requireActor(actor);
   const now = nowSec();
   const nowF = nowFloat();
@@ -1011,6 +1110,9 @@ export async function updateAgentScope(db, agentId, { scope, targetAgentId = nul
              'to_scope', ?1,
              'from_target', target_agent_id,
              'to_target', ?2,
+             'to_trust_mode', COALESCE(?9, trust_mode),
+             'to_ceiling_rung', COALESCE(?10, ceiling_rung),
+             'to_allow_local', COALESCE(?11, allow_local_ingress),
              'tasks_failed', CASE WHEN ?1 = 'send' THEN (SELECT count(*) FROM tasks WHERE recipient_id = agents.id AND status IN ('pending', 'claimed')) ELSE 0 END,
              'tasks_cancelled', CASE WHEN ?1 = 'receive' THEN (SELECT count(*) FROM tasks WHERE sender_id = agents.id AND (status = 'pending' OR (status = 'claimed' AND lease_until <= ?8)))
                                      WHEN ?1 = 'send' THEN (SELECT count(*) FROM tasks WHERE sender_id = agents.id AND recipient_id != ?2 AND (status = 'pending' OR (status = 'claimed' AND lease_until <= ?8)))
@@ -1019,15 +1121,19 @@ export async function updateAgentScope(db, agentId, { scope, targetAgentId = nul
          FROM agents
          WHERE ${guard}`
       )
-      .bind(scope, targetAgentId, agentId, now, a.type, a.id, a.label, nowF),
+      .bind(scope, targetAgentId, agentId, now, a.type, a.id, a.label, nowF, trustMode, ceilingRung, allowLocalIngress),
     db
       .prepare(
         `UPDATE agents
-         SET scope = ?1, target_agent_id = ?2
+         SET scope = ?1,
+             target_agent_id = ?2,
+             trust_mode = COALESCE(?5, trust_mode),
+             ceiling_rung = COALESCE(?6, ceiling_rung),
+             allow_local_ingress = COALESCE(?7, allow_local_ingress)
          WHERE ${guard}
-         RETURNING id, name, description, scope, target_agent_id, enrollment, state, expires_at`
+         RETURNING id, name, description, scope, target_agent_id, trust_mode, ceiling_rung, allow_local_ingress, enrollment, state, expires_at`
       )
-      .bind(scope, targetAgentId, agentId, now),
+      .bind(scope, targetAgentId, agentId, now, trustMode, ceilingRung, allowLocalIngress),
     db
       .prepare(
         `UPDATE tasks
@@ -1077,11 +1183,19 @@ export async function findReachableAgents(db, caller, queryTerm = "") {
       `SELECT r.name, r.description, r.last_seen_at
        FROM agents r
        WHERE ${REACHABLE_PREDICATE}
-         AND (?6 = '' OR instr(lower(r.name), lower(?6)) > 0 OR instr(lower(r.description), lower(?6)) > 0)
-       ORDER BY (lower(r.name) = lower(?6)) DESC, r.name ASC
+         AND (?7 = '' OR instr(lower(r.name), lower(?7)) > 0 OR instr(lower(r.description), lower(?7)) > 0)
+       ORDER BY (lower(r.name) = lower(?7)) DESC, r.name ASC
        LIMIT 20`
     )
-    .bind(now, caller.id, caller.scope, caller.target_agent_id, caller.enrollment, queryTerm)
+    .bind(
+      now,
+      caller.id,
+      caller.scope,
+      caller.target_agent_id,
+      caller.enrollment,
+      caller.allow_local_ingress ? 1 : 0,
+      queryTerm
+    )
     .all();
 
   return (rows.results || []).map((r) => ({
@@ -1091,7 +1205,11 @@ export async function findReachableAgents(db, caller, queryTerm = "") {
   }));
 }
 
-export async function postTaskAtomic(db, caller, { to, kind, payload, key, threadId, notBefore, maxAttempts, includeBodies = false }) {
+export async function postTaskAtomic(
+  db,
+  caller,
+  { to, kind, payload, key, threadId, notBefore, maxAttempts, trustActionId = null, includeBodies = false }
+) {
   const now = nowSec();
   const nowF = nowFloat();
   const taskId = randomHex(16);
@@ -1101,23 +1219,23 @@ export async function postTaskAtomic(db, caller, { to, kind, payload, key, threa
     .prepare(
       `INSERT INTO tasks (
          id, key, thread_id, sender_id, sender_name, recipient_id, recipient_name,
-         kind, payload, status, attempts, max_attempts, not_before, created_at, updated_at
+         kind, payload, status, attempts, max_attempts, not_before, created_at, updated_at, trust_action_id
        )
        SELECT
-         ?7, ?8, ?9, s.id, s.name, r.id, r.name,
-         ?10, ?11, 'pending', 0, ?12, ?13, ?14, ?14
+         ?8, ?9, ?10, s.id, s.name, r.id, r.name,
+         ?11, ?12, 'pending', 0, ?13, ?14, ?15, ?15, ?20
        FROM agents s
-       JOIN agents r ON lower(r.name) = lower(?6)
+       JOIN agents r ON lower(r.name) = lower(?7)
        WHERE s.id = ?2
          AND s.state = 'active'
          AND (s.expires_at IS NULL OR s.expires_at > ?1)
          AND s.scope != 'receive'
          AND ${REACHABLE_PREDICATE}
-         AND (SELECT count(*) FROM tasks WHERE recipient_id = r.id AND (status = 'pending' OR (status = 'claimed' AND (lease_until > ?14 OR attempts < max_attempts)))) < ?15
-         AND (SELECT count(*) FROM tasks WHERE sender_id = s.id AND (status = 'pending' OR (status = 'claimed' AND (lease_until > ?14 OR attempts < max_attempts)))) < ?16
-         AND (SELECT count(*) FROM tasks WHERE sender_id = s.id AND created_at > ?14 - 60) < ?17
-         AND (SELECT count(*) FROM tasks WHERE sender_id = s.id AND created_at > ?14 - 86400) < ?18
-       ON CONFLICT(sender_id, key) DO NOTHING
+         AND (SELECT count(*) FROM tasks WHERE recipient_id = r.id AND (status = 'pending' OR (status = 'claimed' AND (lease_until > ?15 OR attempts < max_attempts)))) < ?16
+         AND (SELECT count(*) FROM tasks WHERE sender_id = s.id AND (status = 'pending' OR (status = 'claimed' AND (lease_until > ?15 OR attempts < max_attempts)))) < ?17
+         AND (SELECT count(*) FROM tasks WHERE sender_id = s.id AND created_at > ?15 - 60) < ?18
+         AND (SELECT count(*) FROM tasks WHERE sender_id = s.id AND created_at > ?15 - 86400) < ?19
+       ON CONFLICT DO NOTHING
        RETURNING *`
     )
     .bind(
@@ -1126,6 +1244,7 @@ export async function postTaskAtomic(db, caller, { to, kind, payload, key, threa
       caller.scope,
       caller.target_agent_id,
       caller.enrollment,
+      caller.allow_local_ingress ? 1 : 0,
       to,
       taskId,
       key,
@@ -1138,7 +1257,8 @@ export async function postTaskAtomic(db, caller, { to, kind, payload, key, threa
       LIMITS.MAX_OPEN_RECIPIENT,
       LIMITS.MAX_OPEN_SENDER,
       LIMITS.MAX_SENDER_PER_MIN,
-      LIMITS.MAX_SENDER_PER_DAY
+      LIMITS.MAX_SENDER_PER_DAY,
+      trustActionId
     )
     .first();
 
@@ -1158,6 +1278,20 @@ export async function postTaskAtomic(db, caller, { to, kind, payload, key, threa
     return { ok: false, code: "unauthorized", status: 401 };
   }
 
+  if (trustActionId) {
+    const existingByAction = await db
+      .prepare("SELECT * FROM tasks WHERE trust_action_id = ?1")
+      .bind(trustActionId)
+      .first();
+    if (existingByAction) {
+      return {
+        ok: true,
+        duplicate: true,
+        task: formatTask(existingByAction, { includePayload: includeBodies, includeResult: includeBodies }),
+      };
+    }
+  }
+
   if (key) {
     const existing = await db
       .prepare("SELECT * FROM tasks WHERE sender_id = ?1 AND key = ?2")
@@ -1173,8 +1307,16 @@ export async function postTaskAtomic(db, caller, { to, kind, payload, key, threa
   }
 
   const reachable = await db
-    .prepare(`SELECT 1 FROM agents r WHERE lower(r.name) = lower(?6) AND ${REACHABLE_PREDICATE}`)
-    .bind(now, caller.id, caller.scope, caller.target_agent_id, caller.enrollment, to)
+    .prepare(`SELECT 1 FROM agents r WHERE lower(r.name) = lower(?7) AND ${REACHABLE_PREDICATE}`)
+    .bind(
+      now,
+      caller.id,
+      caller.scope,
+      caller.target_agent_id,
+      caller.enrollment,
+      caller.allow_local_ingress ? 1 : 0,
+      to
+    )
     .first();
 
   return { ok: false, code: reachable ? "queue_or_sender_limit" : "recipient_unavailable" };
@@ -1242,6 +1384,7 @@ export async function completeTaskAtomic(db, caller, { id, attempt, result, stat
     return {
       ok: true,
       already_finished: false,
+      trust_action_id: updated.trust_action_id ?? null,
       task: formatTask(updated, { includePayload: includeBodies, includeResult: includeBodies }),
     };
   }

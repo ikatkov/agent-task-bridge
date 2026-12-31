@@ -5,10 +5,12 @@
 // All operator administration lives on the separate Access-protected Admin Worker.
 
 import guide from "../PAIRING.txt";
+export { TrustGate } from "./trust-gate.ts";
 import {
   LIMITS,
   PRIVACY_HEADERS,
   BridgeError,
+  isValidActionId,
   isValidAgentName,
   isValidDescription,
   isValidId,
@@ -44,7 +46,63 @@ import {
 
 const CLAIM_TOOLS = new Set(["claim_task", "complete_task"]);
 const SEND_TOOLS = new Set(["post_task", "find_agents", "cancel_task"]);
-const TASK_STATUSES = new Set(["pending", "claimed", "done", "failed", "cancelled"]);
+const TASK_STATUSES = new Set(["review", "rejected", "pending", "claimed", "done", "failed", "cancelled"]);
+
+function isSupervisedSender(caller) {
+  return (
+    (caller.trust_mode && caller.trust_mode !== "auto") ||
+    (caller.ceiling_rung && caller.ceiling_rung !== "auto") ||
+    Boolean(caller.allow_local_ingress && caller.enrollment !== "register")
+  );
+}
+
+function getTrustGate(ctx) {
+  return ctx?.exports?.TrustGate ? ctx.exports.TrustGate.getByName("bridge") : null;
+}
+
+function isoMs(ms) {
+  return ms == null ? null : new Date(ms).toISOString();
+}
+
+function mapTrustStatus(status) {
+  if (status === "held") return "review";
+  if (status === "rejected" || status === "vetoed" || status === "denied") return "rejected";
+  if (status === "cancelled" || status === "expired") return "cancelled";
+  return status;
+}
+
+function formatTrustActionAsTask(action, { includePayload = false, includeResult = false } = {}) {
+  const facts = action.spec?.facts || {};
+  const payloadSpec = action.spec?.payload || {};
+  const innerPayload = payloadSpec.payload ?? {};
+  const payloadBytes = typeof facts.payloadBytes === "number" ? facts.payloadBytes : JSON.stringify(innerPayload).length;
+  const out = {
+    id: action.id,
+    key: payloadSpec.key ?? null,
+    thread_id: payloadSpec.thread_id ?? null,
+    sender: facts.senderName || action.spec?.caller?.actor || "",
+    recipient: facts.recipientName || payloadSpec.to || "",
+    kind: facts.kind || payloadSpec.kind || "",
+    status: mapTrustStatus(action.status),
+    supervision_rung: action.supervisionRung,
+    eligible_after: isoMs(action.eligibleAfter),
+    attempts: 0,
+    max_attempts: payloadSpec.max_attempts ?? 3,
+    lease_until: null,
+    not_before: payloadSpec.not_before != null ? new Date(payloadSpec.not_before * 1000).toISOString() : null,
+    created_at: isoMs(action.createdAt),
+    updated_at: isoMs(action.updatedAt),
+    payload_bytes: payloadBytes,
+    result_bytes: 0,
+  };
+  if (includePayload) {
+    out.payload = innerPayload;
+  }
+  if (includeResult) {
+    out.result = action.error && out.status === "rejected" ? { error: action.error } : null;
+  }
+  return out;
+}
 
 const json = (body, status = 200, headers = {}) =>
   new Response(JSON.stringify(body), {
@@ -128,7 +186,7 @@ const TOOL_SCHEMAS = [
     "list_tasks",
     "List recent tasks visible to you, newest first. Returns compact summaries by default (use get_task for full payload/result).",
     {
-      status: { enum: ["pending", "claimed", "done", "failed", "cancelled"] },
+      status: { enum: ["review", "rejected", "pending", "claimed", "done", "failed", "cancelled"] },
       peer: { ...S, description: "optional peer agent name filter" },
       thread_id: { ...S, description: "optional thread_id filter" },
       limit: { type: "integer" },
@@ -136,6 +194,13 @@ const TOOL_SCHEMAS = [
     },
     [],
     true,
+  ],
+  [
+    "unregister_self",
+    "Permanently revoke your own credential on this bridge. Requires passing your exact agent name as confirmation. Only call when your user explicitly asks you to unregister.",
+    { name: { ...S, description: "your exact agent name as confirmation" } },
+    ["name"],
+    false,
   ],
 ];
 
@@ -154,7 +219,7 @@ function isToolAllowed(caller, toolName) {
   return true;
 }
 
-async function runTool(db, caller, toolName, args, config, ipKey) {
+async function runTool(db, caller, toolName, args, config, ipKey, trustGate) {
   if (!args || typeof args !== "object" || Array.isArray(args)) {
     throw new BridgeError("invalid_arguments");
   }
@@ -200,6 +265,39 @@ async function runTool(db, caller, toolName, args, config, ipKey) {
         }
         attemptsCap = max_attempts;
       }
+
+      if (trustGate && isSupervisedSender(caller)) {
+        const res = await trustGate.proposeTask(caller.id, {
+          to,
+          kind,
+          payload: payload ?? {},
+          key,
+          thread_id,
+          not_before: nb,
+          max_attempts: attemptsCap,
+        });
+        if (!res.ok) {
+          logDenied("/tool/post_task", res.code, ipKey, caller.id);
+          throw new BridgeError(res.code, res.status || 400);
+        }
+        if (res.outcome === "executed" && res.action?.result?.task?.id) {
+          const live = await getTaskVisible(db, caller, res.action.result.task.id, {
+            includePayload: include_bodies,
+            includeResult: include_bodies,
+          });
+          if (live) {
+            return { duplicate: Boolean(res.duplicate), task: live };
+          }
+        }
+        return {
+          duplicate: Boolean(res.duplicate),
+          task: formatTrustActionAsTask(res.action, {
+            includePayload: include_bodies,
+            includeResult: include_bodies,
+          }),
+        };
+      }
+
       const res = await postTaskAtomic(db, caller, {
         to,
         kind,
@@ -218,12 +316,24 @@ async function runTool(db, caller, toolName, args, config, ipKey) {
       return { duplicate: res.duplicate, task: res.task };
     }
 
-    case "claim_task":
-      return claimTaskAtomic(db, caller, config.leaseSeconds);
+    case "claim_task": {
+      const first = await claimTaskAtomic(db, caller, config.leaseSeconds);
+      if (first.task || !trustGate) return first;
+      // If no task is immediately pending, nudge TrustGate in case a wait_then_act window just elapsed.
+      try {
+        const ticked = await trustGate.runTick();
+        if (ticked?.dispatched?.length > 0) {
+          return claimTaskAtomic(db, caller, config.leaseSeconds);
+        }
+      } catch {
+        // Non-fatal fallback; alarm and cron also run tick().
+      }
+      return first;
+    }
 
     case "complete_task": {
       const { id, attempt, result = null, status = "done", include_bodies = false } = args;
-      if (!isValidTaskId(id)) throw new BridgeError("invalid_task_id");
+      if (!isValidTaskId(id) || isValidActionId(id)) throw new BridgeError("invalid_task_id");
       if (!Number.isInteger(attempt) || attempt < 1) throw new BridgeError("invalid_attempt");
       if (status !== "done" && status !== "failed") throw new BridgeError("invalid_status");
       if (typeof include_bodies !== "boolean") throw new BridgeError("invalid_arguments");
@@ -238,12 +348,40 @@ async function runTool(db, caller, toolName, args, config, ipKey) {
         const httpStatus = res.status || (res.code === "task_not_found" ? 404 : 409);
         throw new BridgeError(res.code, httpStatus);
       }
+      if (!res.already_finished && res.trust_action_id && trustGate) {
+        try {
+          await trustGate.reportTaskOutcome(
+            res.trust_action_id,
+            caller.id,
+            status === "done" ? "ok" : "failed",
+            status === "done" ? "recipient_completed" : "recipient_failed"
+          );
+        } catch {
+          // Task completion already committed in D1.
+        }
+      }
       return { already_finished: res.already_finished, task: res.task };
     }
 
     case "cancel_task": {
       const { id } = args;
       if (!isValidTaskId(id)) throw new BridgeError("invalid_task_id");
+      if (isValidActionId(id)) {
+        if (!trustGate) throw new BridgeError("task_not_found", 404);
+        const action = await trustGate.getActionForSender(caller.id, id);
+        if (!action) throw new BridgeError("task_not_found", 404);
+        if (action.status === "completed" && action.result?.task?.id) {
+          const res = await cancelTaskAtomic(db, caller, action.result.task.id);
+          if (!res.ok) throw new BridgeError(res.code, res.code === "task_not_found" ? 404 : 409);
+          return { already_cancelled: res.already_cancelled, task: res.task };
+        }
+        const cres = await trustGate.cancelActionForSender(caller.id, id);
+        if (!cres.ok) throw new BridgeError(cres.code, cres.code === "task_not_found" ? 404 : 409);
+        return {
+          already_cancelled: Boolean(cres.already_cancelled),
+          task: formatTrustActionAsTask(cres.action, { includePayload: false, includeResult: false }),
+        };
+      }
       const res = await cancelTaskAtomic(db, caller, id);
       if (!res.ok) {
         throw new BridgeError(res.code, res.code === "task_not_found" ? 404 : 409);
@@ -256,6 +394,24 @@ async function runTool(db, caller, toolName, args, config, ipKey) {
       if (!isValidTaskId(id)) throw new BridgeError("invalid_task_id");
       if (typeof include_payload !== "boolean" || typeof include_result !== "boolean") {
         throw new BridgeError("invalid_arguments");
+      }
+      if (isValidActionId(id)) {
+        if (!trustGate) throw new BridgeError("task_not_found", 404);
+        const action = await trustGate.getActionForSender(caller.id, id);
+        if (!action) throw new BridgeError("task_not_found", 404);
+        if (action.status === "completed" && action.result?.task?.id) {
+          const live = await getTaskVisible(db, caller, action.result.task.id, {
+            includePayload: include_payload,
+            includeResult: include_result,
+          });
+          if (live) return { task: live };
+        }
+        return {
+          task: formatTrustActionAsTask(action, {
+            includePayload: include_payload,
+            includeResult: include_result,
+          }),
+        };
       }
       const task = await getTaskVisible(db, caller, id, {
         includePayload: include_payload,
@@ -273,15 +429,67 @@ async function runTool(db, caller, toolName, args, config, ipKey) {
       if (typeof include_bodies !== "boolean") throw new BridgeError("invalid_arguments");
       const parsedLimit = limit === undefined || limit === null ? 20 : Number(limit);
       if (!Number.isInteger(parsedLimit)) throw new BridgeError("invalid_limit");
-      return {
-        tasks: await listTasksVisible(db, caller, {
-          status,
-          peer,
-          threadId: thread_id,
-          limit: parsedLimit,
-          includeBodies: include_bodies,
-        }),
-      };
+      const boundedLimit = Math.max(1, Math.min(parsedLimit, 100));
+
+      const d1Tasks =
+        status === "review" || status === "rejected"
+          ? []
+          : await listTasksVisible(db, caller, {
+              status,
+              peer,
+              threadId: thread_id,
+              limit: boundedLimit,
+              includeBodies: include_bodies,
+            });
+
+      let reviewTasks = [];
+      if (
+        trustGate &&
+        caller.scope !== "receive" &&
+        isSupervisedSender(caller) &&
+        (status === null || status === "review" || status === "rejected" || status === "cancelled")
+      ) {
+        const actions = await trustGate.listActionsForSender(caller.id, boundedLimit);
+        reviewTasks = actions
+          .map((a) =>
+            formatTrustActionAsTask(a, {
+              includePayload: include_bodies,
+              includeResult: include_bodies,
+            })
+          )
+          .filter((t) => {
+            if (status && t.status !== status) return false;
+            if (peer && t.recipient.toLowerCase() !== peer.toLowerCase()) return false;
+            if (thread_id && t.thread_id !== thread_id) return false;
+            return true;
+          });
+      }
+
+      const merged = [...reviewTasks, ...d1Tasks]
+        .sort((a, b) => Date.parse(b.created_at || 0) - Date.parse(a.created_at || 0))
+        .slice(0, boundedLimit);
+      return { tasks: merged };
+    }
+
+    case "unregister_self": {
+      if (Object.keys(args).length !== 1 || args.name !== caller.name) {
+        throw new BridgeError("self_revocation_only", 403);
+      }
+      const revoked = await revokeAgent(db, caller.id, {
+        type: "agent",
+        id: caller.id,
+        label: caller.name,
+        ip: ipKey,
+      });
+      if (!revoked) throw new BridgeError("unauthorized", 401);
+      if (trustGate) {
+        try {
+          await trustGate.onAgentRevoked(caller.id, caller.name);
+        } catch {
+          // Best-effort cleanup of held actions after D1 revocation.
+        }
+      }
+      return { revoked: true, name: caller.name };
     }
 
     default:
@@ -289,7 +497,7 @@ async function runTool(db, caller, toolName, args, config, ipKey) {
   }
 }
 
-async function handleMcpRpc(msg, db, caller, config, ipKey) {
+async function handleMcpRpc(msg, db, caller, config, ipKey, trustGate) {
   const { method, id, params = {} } = msg;
   if (id === undefined || id === null) return null; // JSON-RPC notification
   if (!params || typeof params !== "object" || Array.isArray(params)) {
@@ -322,7 +530,7 @@ async function handleMcpRpc(msg, db, caller, config, ipKey) {
     }
     try {
       const args = params.arguments === undefined ? {} : params.arguments;
-      const out = await runTool(db, caller, toolName, args, config, ipKey);
+      const out = await runTool(db, caller, toolName, args, config, ipKey, trustGate);
       return ok({ content: [{ type: "text", text: JSON.stringify(out) }], isError: false });
     } catch (err) {
       const code = err instanceof BridgeError ? err.code : "internal_error";
@@ -340,7 +548,19 @@ async function checkLimit(limiter, key) {
 
 export default {
   async scheduled(_event, env, ctx) {
-    ctx.waitUntil(runMaintenanceCron(env.DB));
+    ctx.waitUntil(
+      (async () => {
+        await runMaintenanceCron(env.DB);
+        const trustGate = getTrustGate(ctx);
+        if (trustGate) {
+          try {
+            await trustGate.runTick();
+          } catch {
+            // Non-fatal; DO alarm also drives tick().
+          }
+        }
+      })()
+    );
   },
 
   async fetch(request, env, ctx) {
@@ -559,6 +779,10 @@ async function handleFetch(request, env, ctx) {
       label: caller.name,
       ip: ipNorm,
     });
+    if (revoked) {
+      const trustGate = getTrustGate(ctx);
+      if (trustGate) ctx.waitUntil(trustGate.onAgentRevoked(caller.id, caller.name));
+    }
     return new Response(null, { status: revoked ? 204 : 401, headers: PRIVACY_HEADERS });
   }
 
@@ -575,10 +799,11 @@ async function handleFetch(request, env, ctx) {
     leaseSeconds: Math.max(1, parseInt(env.LEASE_SECONDS || "600", 10) || 600),
     defaultMaxAttempts: Math.max(1, Math.min(parseInt(env.MAX_ATTEMPTS || "3", 10) || 3, 10)),
   };
+  const trustGate = getTrustGate(ctx);
 
   if (restTool) {
     try {
-      const out = await runTool(env.DB, caller, restTool, body, config, ipNorm);
+      const out = await runTool(env.DB, caller, restTool, body, config, ipNorm, trustGate);
       return json(out, 200);
     } catch (err) {
       if (err instanceof BridgeError) {
@@ -588,6 +813,6 @@ async function handleFetch(request, env, ctx) {
     }
   }
 
-  const reply = await handleMcpRpc(body, env.DB, caller, config, ipNorm);
+  const reply = await handleMcpRpc(body, env.DB, caller, config, ipNorm, trustGate);
   return reply ? json(reply, 200) : new Response(null, { status: 202, headers: PRIVACY_HEADERS });
 }

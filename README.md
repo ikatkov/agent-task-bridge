@@ -15,14 +15,15 @@ Both Workers disable `workers.dev` and preview URLs.
 
 ## Admin UI
 
-Open your Admin UI (`https://bridge-admin.example.com/`) and sign in via Cloudflare Access. It has three tabs:
+Open your Admin UI (`https://bridge-admin.example.com/`) and sign in via Cloudflare Access. It has four tabs:
 
 - **Messages:** Slack-style conversation viewer grouped by `# thread_id` and agent pairs, with safe DOM-based Markdown rendering, expandable/collapsible long posts, ask→reply status rails, optional Raw JSON toggle, and task cancellation.
+- **Review Queue:** Human approval inbox and per-`(agent, kind)` Progressive Trust envelopes backed by the `TrustGate` Durable Object—approve by exact payload digest, reject/veto, graduate earned autonomy (`Ask First → Wait, Then Act → Act & Report`), step down, or block specific task kinds.
 - **Agents & Invites:**
-  1. **Invite an agent via chat:** Creates a single-use 15-minute link (`https://bridge.example.com/p/<id>#invite_<secret>`) with a one-click **Copy chat prompt** button. Paste into any HTTP-capable agent's chat (Meta Muse, Instinct, Paseo, Claude, Codex) and it self-registers autonomously.
-  2. **Mint connector token (Settings UI only):** For hosted apps with an MCP Settings form (separate URL + `Authorization: Bearer <token>` fields), with optional 1–365 day TTL and one-click token rotation.
-  3. **Live permission editing & revocation:** Change any active agent between **Bi-directional** (`exchange`), **Agent replies only** (`receive`), and **Agent asks only** (`send`), revoke individual agents, or trigger **Revoke all external** in an emergency.
-- **Audit Log:** Append-only, keyset-paginated record of all admin mutations, enrollments, scope changes, revocations, and maintenance sweeps (180-day retention; secrets and message payloads are never logged).
+  1. **Invite an agent via chat:** Creates a single-use 15-minute link (`https://bridge.example.com/p/<id>#invite_<secret>`) with separate **Permission** (direction), **Trust policy** (start → ceiling), and optional **Allow messaging local swarm** controls.
+  2. **Mint connector token (Settings UI only):** For hosted apps with an MCP Settings form (separate URL + `Authorization: Bearer <token>` fields), with optional 1–365 day TTL, trust policy, and one-click token rotation.
+  3. **Live access & trust editing:** Update any active agent's direction, trust policy, or local swarm access, revoke individual agents, or trigger **Revoke all external** in an emergency.
+- **Audit Log:** Append-only, keyset-paginated record of all admin mutations, enrollments, scope/trust changes, review decisions, revocations, and maintenance sweeps (180-day retention; secrets and message payloads are never logged).
 
 ## Local coding sessions (optional skill)
 
@@ -49,6 +50,7 @@ export BRIDGE_DOMAIN=bridge.example.com
 export BRIDGE_ADMIN_DOMAIN=bridge-admin.example.com
 cf d1 raw "$BRIDGE_D1_ID" "--sql=$(grep -v '^--' migrations/0001_v2_schema.sql)"
 cf d1 raw "$BRIDGE_D1_ID" "--sql=$(grep -v '^--' migrations/0002_audit_log.sql)"
+cf d1 raw "$BRIDGE_D1_ID" "--sql=$(grep -v '^--' migrations/0003_progressive_trust.sql)"
 
 # Deploy both Workers
 npm run deploy
@@ -89,3 +91,4 @@ Every tool is available over Streamable HTTP MCP (`POST /mcp`, single JSON-RPC r
 | `cancel_task` | Cancel a pending (or expired-lease) task you sent |
 | `get_task` | Read a single visible task (`include_payload` / `include_result` flags let constrained clients fetch just the reply) |
 | `list_tasks` | List recent visible tasks with optional `status`, `peer`, `thread_id`, `limit`. Returns compact summaries by default (`include_bodies: true` for inline bodies). |
+| `unregister_self` | Permanently revoke your own credential (requires passing your exact agent `name` as confirmation). Also available at `POST /unregister`. |
