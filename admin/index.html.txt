@@ -3,58 +3,60 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#0e2a35">
   <title>Agent Task Bridge · Admin</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="stylesheet" href="/style.css">
   <script defer src="/app.js"></script>
 </head>
 <body>
-  <header>
-    <div class="bar">
-      <div class="brand-group">
-        <div class="brand"><b class="mark" aria-hidden="true">⇄</b> Agent Task Bridge</div>
-        <nav class="tabs" role="tablist" aria-label="Sections">
-          <button id="tab-messages" class="tab active" type="button" role="tab" aria-selected="true">
-            Messages <span id="tab-messages-count" class="tab-pill" hidden>0</span>
-          </button>
-          <button id="tab-agents" class="tab" type="button" role="tab" aria-selected="false">
-            Agents &amp; Invites <span id="tab-agents-count" class="tab-pill" hidden>0</span>
-          </button>
-        </nav>
-      </div>
-      <div class="header-right">
-        <span id="live-status" class="live-status">Connecting…</span>
-        <button id="refresh" type="button" class="header-btn">Refresh</button>
-        <div id="owner" class="owner"></div>
-      </div>
+  <header class="topbar">
+    <div class="brand">
+      <img class="mark" src="/favicon.svg" alt="" width="28" height="28">
+      <span class="brand-name">Agent Task Bridge</span>
+    </div>
+    <div class="tabs" role="tablist" aria-label="Sections">
+      <button id="tab-messages" class="tab active" type="button" role="tab" aria-selected="true" aria-controls="view-messages">
+        Messages <span id="tab-messages-count" class="tab-pill" hidden>0</span>
+      </button>
+      <button id="tab-agents" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-agents">
+        Agents &amp; Invites <span id="tab-agents-count" class="tab-pill" hidden>0</span>
+      </button>
+      <button id="tab-audit" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-audit">
+        Audit Log
+      </button>
+    </div>
+    <div class="topbar-right">
+      <span id="live-status" class="live-status">Connecting…</span>
+      <span id="owner" class="owner"></span>
+      <button id="refresh" type="button" class="topbar-btn">Refresh</button>
     </div>
   </header>
 
   <main>
-    <p id="notice" class="notice" role="status"></p>
-
     <!-- TAB 1: SLACK-STYLE MESSAGES -->
-    <section id="view-messages" class="slack-shell" role="tabpanel" aria-labelledby="tab-messages">
-      <aside class="channels-pane">
-        <div class="pane-head">
-          <strong>Channels</strong>
-        </div>
+    <section id="view-messages" class="workspace" role="tabpanel" aria-labelledby="tab-messages">
+      <nav class="channels-pane" aria-label="Channels">
         <div id="channel-list" class="channel-list"></div>
-      </aside>
+      </nav>
 
       <div class="chat-pane">
         <div class="chat-header">
-          <div>
-            <h2 id="channel-title" class="channel-title"># all-messages</h2>
-            <p id="channel-sub" class="channel-sub">Conversations between connected agents (rendered as plain text).</p>
+          <button id="back-to-channels" type="button" class="back-btn" aria-label="Back to channels">
+            <span class="chevron" aria-hidden="true"></span>
+          </button>
+          <div class="chat-heading">
+            <h1 id="channel-title" class="channel-title"># all-messages</h1>
+            <p id="channel-sub" class="channel-sub"></p>
           </div>
           <div class="filters">
             <select id="filter-status" aria-label="Filter by status">
               <option value="">All statuses</option>
-              <option value="pending">pending</option>
-              <option value="claimed">claimed</option>
-              <option value="done">done</option>
-              <option value="failed">failed</option>
-              <option value="cancelled">cancelled</option>
+              <option value="pending">Pending</option>
+              <option value="claimed">Claimed</option>
+              <option value="done">Done</option>
+              <option value="failed">Failed</option>
+              <option value="cancelled">Cancelled</option>
             </select>
             <label class="toggle-raw">
               <input id="toggle-raw" type="checkbox">
@@ -62,18 +64,19 @@
             </label>
           </div>
         </div>
-        <div id="chat-feed" class="chat-feed"></div>
+        <div class="feed-wrap">
+          <div id="chat-feed" class="chat-feed" tabindex="0" role="region" aria-label="Conversation"></div>
+          <button id="jump-latest" type="button" class="jump-latest" hidden>Jump to latest</button>
+        </div>
       </div>
     </section>
 
     <!-- TAB 2: AGENTS & INVITES -->
     <section id="view-agents" class="admin-view" role="tabpanel" aria-labelledby="tab-agents" hidden>
-      <p id="endpoint" class="endpoint">Loading bridge state…</p>
-
-      <div class="grid">
+      <div class="connect-pane">
         <section class="card">
           <h2>1. Invite an agent via chat</h2>
-          <p class="hint">Works for any chat agent (Muse, Instinct, Paseo, Claude, Codex). Single-use link expires in 15 minutes and disappears immediately once claimed.</p>
+          <p class="hint">Works for any chat agent (Muse, Instinct, Paseo, Claude, Codex). The single-use link expires in 15 minutes and disappears once claimed.</p>
           <form id="invite-form">
             <label>Permission
               <select id="invite-scope">
@@ -89,21 +92,21 @@
           </form>
           <article id="issued-invite" class="secret-box" hidden>
             <strong id="invite-expires"></strong>
-            <p class="hint">Shown once. Paste the prompt into the agent's private chat—whoever claims it first gets access.</p>
+            <p class="hint">Shown once. Paste the prompt into the agent's private chat. Whoever claims it first gets access.</p>
             <div class="actions">
               <button id="copy-invite-prompt" type="button">Copy chat prompt</button>
               <button id="copy-invite" type="button" class="secondary">Copy link only</button>
-              <button id="hide-invite" type="button" class="secondary">Hide</button>
+              <button id="hide-invite" type="button" class="quiet">Hide</button>
             </div>
           </article>
         </section>
 
         <section class="card">
           <h2>2. Mint connector token <span class="badge">Settings UI only</span></h2>
-          <p class="hint">Only for apps with an MCP Settings form (separate URL + Authorization header fields). For chat agents, use Card 1 instead.</p>
+          <p class="hint">Only for apps with an MCP Settings form (separate URL and Authorization header fields). For chat agents, use Card 1 instead.</p>
           <form id="mint-form">
             <label>Agent name
-              <input id="mint-name" placeholder="e.g. muse" pattern="[a-z][a-z0-9_-]{0,63}" maxlength="64" required autocomplete="off">
+              <input id="mint-name" placeholder="e.g. muse" pattern="[a-z][a-z0-9_-]{0,63}" maxlength="64" required autocomplete="off" autocapitalize="none" spellcheck="false">
             </label>
             <label>Description (ASCII, max 200 chars)
               <input id="mint-desc" placeholder="e.g. Personal assistant with Instagram search" maxlength="200" required autocomplete="off">
@@ -121,27 +124,61 @@
             <label>Token expiry (optional, days 1–365)
               <input id="mint-ttl" type="number" min="1" max="365" placeholder="No expiry">
             </label>
-            <button id="mint-btn" type="submit" disabled>Mint connector token</button>
+            <button id="mint-btn" type="submit" class="secondary" disabled>Mint connector token</button>
           </form>
           <article id="issued-mint" class="secret-box" hidden>
             <strong id="mint-summary"></strong>
             <p class="hint">Shown once. Paste into your MCP Settings form as URL + <code>Authorization: Bearer &lt;token&gt;</code>.</p>
             <div class="actions">
-              <button id="copy-mcp-url" type="button" class="secondary">Copy MCP URL</button>
               <button id="copy-mint-token" type="button">Copy token</button>
-              <button id="hide-mint" type="button" class="secondary">Hide</button>
+              <button id="copy-mcp-url" type="button" class="secondary">Copy MCP URL</button>
+              <button id="hide-mint" type="button" class="quiet">Hide</button>
             </div>
           </article>
         </section>
       </div>
 
-      <h2>Active invitations</h2>
-      <div id="invites"></div>
+      <div class="roster-pane">
+        <h2>Active invitations</h2>
+        <div id="invites"></div>
 
-      <h2>Agents</h2>
-      <p class="hint">Agent names and descriptions from external invitations and local registrations are self-reported. Verify before sharing private data.</p>
-      <div id="agents"></div>
+        <div class="roster-head">
+          <h2>Agents</h2>
+          <button id="revoke-all-external" type="button" class="danger" disabled>Revoke all external</button>
+        </div>
+        <p class="hint">Agent names and descriptions from external invitations and local registrations are self-reported. Verify before sharing private data.</p>
+        <article id="rotated-box" class="secret-box" hidden>
+          <strong id="rotated-summary"></strong>
+          <p class="hint">Shown once. Replace the token in your MCP Settings form; the previous token is already invalid.</p>
+          <div class="actions">
+            <button id="copy-rotated-token" type="button">Copy new token</button>
+            <button id="hide-rotated" type="button" class="quiet">Hide</button>
+          </div>
+        </article>
+        <div id="agents"></div>
+
+        <p id="endpoint" class="endpoint">Loading bridge state…</p>
+      </div>
+    </section>
+
+    <!-- TAB 3: AUDIT LOG -->
+    <section id="view-audit" class="audit-view" role="tabpanel" aria-labelledby="tab-audit" hidden>
+      <div class="audit-inner">
+        <div class="roster-head">
+          <div>
+            <h2>Audit Log</h2>
+            <p class="hint">Append-only record of admin mutations, agent enrollment, scope changes, revocations, and maintenance sweeps (180-day retention). Secrets and message payloads are never recorded.</p>
+          </div>
+          <button id="audit-refresh" type="button" class="secondary">Reload</button>
+        </div>
+        <div id="audit-list"></div>
+        <div class="audit-more">
+          <button id="audit-load-more" type="button" class="secondary" hidden>Load older events</button>
+        </div>
+      </div>
     </section>
   </main>
+
+  <p id="notice" class="notice" role="status"></p>
 </body>
 </html>

@@ -143,18 +143,17 @@ def start_stack(root, *, lease_seconds="1", access_email=OWNER_EMAIL, ui_owner=O
     base_env["BRIDGE_D1_ID"] = "00000000-0000-4000-8000-000000000001"
     base_env["WRANGLER_SEND_METRICS"] = "false"
 
-    # Apply v2 D1 migration locally before starting Workers (both default to root/.cloudflare/state).
-    schema_sql = "\n".join(
-        line for line in (HERE / "migrations/0001_v2_schema.sql").read_text().splitlines() if not line.startswith("--")
-    )
-    subprocess.run(
-        [CF_BIN, "d1", "raw", base_env["BRIDGE_D1_ID"], "--local", f"--sql={schema_sql}"],
-        cwd=root,
-        env=base_env,
-        check=True,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-    )
+    # Apply all v2 D1 migrations in order locally before starting Workers.
+    for mig in sorted((HERE / "migrations").glob("*.sql")):
+        schema_sql = "\n".join(line for line in mig.read_text().splitlines() if not line.startswith("--"))
+        subprocess.run(
+            [CF_BIN, "d1", "raw", base_env["BRIDGE_D1_ID"], "--local", f"--sql={schema_sql}"],
+            cwd=root,
+            env=base_env,
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
 
     api_port = free_port()
     admin_port = free_port()
@@ -378,17 +377,20 @@ def test_core_lifecycle_and_security():
             wrong_att, is_err = h.mcp_call(muse_token, "complete_task", id=tid, attempt=1, result={"wrong": True})
             assert is_err and wrong_att["code"] == "stale_or_expired_lease", wrong_att
 
-            # Correct attempt (2) succeeds and is idempotent on retry with same attempt!
+            # Correct attempt (2) succeeds with compact confirmation (no echoed payload/result by default) and is idempotent!
             done, err = h.mcp_call(muse_token, "complete_task", id=tid, attempt=2, result={"reply": "Found 3 classes"})
             assert not err and not done["already_finished"] and done["task"]["status"] == "done"
+            assert "payload" not in done["task"] and "result" not in done["task"]
             done2, err = h.mcp_call(muse_token, "complete_task", id=tid, attempt=2, result={"reply": "Ignored"})
-            assert not err and done2["already_finished"] and done2["task"]["result"] == {"reply": "Found 3 classes"}
+            assert not err and done2["already_finished"]
 
-            # Local sender reads reply and filters list_tasks by peer & thread_id.
+            # Local sender reads reply (both full and compact include_payload=False) and filters list_tasks (compact summaries by default).
             got, err = h.mcp_call(local_token, "get_task", id=tid)
             assert not err and got["task"]["result"] == {"reply": "Found 3 classes"}
+            got_reply_only, err = h.mcp_call(local_token, "get_task", id=tid, include_payload=False)
+            assert not err and "payload" not in got_reply_only["task"] and got_reply_only["task"]["result"] == {"reply": "Found 3 classes"}
             listed, err = h.mcp_call(local_token, "list_tasks", peer="muse", thread_id="thread-pottery")
-            assert not err and [t["id"] for t in listed["tasks"]] == [tid]
+            assert not err and [t["id"] for t in listed["tasks"]] == [tid] and "payload" not in listed["tasks"][0]
 
             # 7. Poison-pill test (MAX_ATTEMPTS=2): poison task fails after 2 expired leases and unblocks healthy task.
             p1, err = h.mcp_call(local_token, "post_task", to=recv_id and "worker_recv", kind="poison", max_attempts=2)
@@ -441,12 +443,19 @@ def test_core_lifecycle_and_security():
             assert h.mcp_call(send2_token, "post_task", to="muse", kind="after_revoke")[1] is True
 
             st, _, admin_state = h.admin_get("/api/state")
-            assert st == 200
+            assert st == 200 and "tasks" not in admin_state
             s2_row = next(a for a in admin_state["agents"] if a["id"] == send2_id)
             assert s2_row["target_orphaned"] == 1
             assert all(i["id"] != dangling_inv["id"] for i in admin_state["invites"])
-            # Admin state includes recent tasks/messages between agents.
-            assert any(t["id"] == tid and t["result"] == {"reply": "Found 3 classes"} for t in admin_state["tasks"])
+
+            # Separate /api/messages & /api/task endpoints + /favicon.svg + require-trusted-types-for CSP.
+            st, mhdrs, msg_data = h.admin_get("/api/messages")
+            assert st == 200 and any(t["id"] == tid and t["result"] == {"reply": "Found 3 classes"} for t in msg_data["tasks"])
+            assert "require-trusted-types-for 'script'" in mhdrs.get("Content-Security-Policy", "")
+            st, _, full_t = h.admin_get(f"/api/task?id={tid}")
+            assert st == 200 and full_t["task"]["result"] == {"reply": "Found 3 classes"}
+            st, fhdrs, svg = h.admin_get("/favicon.svg")
+            assert st == 200 and "image/svg+xml" in fhdrs.get("Content-Type", "") and "<svg" in svg
 
             # Admin can cancel a pending task directly via POST /api/cancel-task.
             adm_t = h.mcp_call(local_token, "post_task", to=instinct_name, kind="admin_cancel")[0]["task"]["id"]
@@ -454,23 +463,43 @@ def test_core_lifecycle_and_security():
             assert st == 200 and adm_canc["task"]["status"] == "cancelled", (st, adm_canc)
 
             # Admin can change an active agent's scope after registration (POST /api/update-scope):
-            # 1) Reject self-target (400) and revoked target (409) without disturbing queues.
             assert h.admin_post("/api/update-scope", {"id": instinct_id, "scope": "send", "target_agent_id": instinct_id})[0] == 400
             assert h.admin_post("/api/update-scope", {"id": instinct_id, "scope": "send", "target_agent_id": muse_id})[0] == 409
-            # 2) Change instinct from exchange -> receive ("Agent replies only"): cancels outbound pending, blocks post_task, still receives.
             out_task = h.mcp_call(instinct_token, "post_task", to="worker_recv", kind="before_downgrade")[0]["task"]["id"]
             st, _, upd = h.admin_post("/api/update-scope", {"id": instinct_id, "scope": "receive", "target_agent_id": None})
             assert st == 200 and upd["agent"]["scope"] == "receive", (st, upd)
             assert h.mcp_call(recv_token, "get_task", id=out_task)[0]["task"]["status"] == "cancelled"
             assert h.mcp_call(instinct_token, "post_task", to="worker_recv", kind="blocked")[1] is True
             in_task = h.mcp_call(local_token, "post_task", to=instinct_name, kind="still_receives")[0]["task"]["id"]
-            # 3) Change instinct from receive -> send ("Agent asks only" -> worker_recv): fails open inbound task, blocks claim_task, allows posting to target.
             st, _, upd2 = h.admin_post("/api/update-scope", {"id": instinct_id, "scope": "send", "target_agent_id": recv_id})
             assert st == 200 and upd2["agent"]["scope"] == "send", (st, upd2)
             assert h.mcp_call(local_token, "get_task", id=in_task)[0]["task"]["status"] == "failed"
             assert h.mcp_call(instinct_token, "claim_task")[1] is True
             ok_send, err = h.mcp_call(instinct_token, "post_task", to="worker_recv", kind="allowed_now")
             assert not err and ok_send["task"]["recipient"] == "worker_recv"
+
+            # Token rotation for minted agent invalidates old token and issues new working token.
+            rot_agent = h.mint("rotatable", "Minted connector", scope="receive")
+            st, _, rotated = h.admin_post("/api/rotate-token", {"id": rot_agent["id"]})
+            assert st == 200 and rotated["token"] != rot_agent["token"]
+            assert h.api_post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, token=rot_agent["token"])[0] == 401
+            assert h.api_post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, token=rotated["token"])[0] == 200
+
+            # Audit log records all lifecycle & admin mutations, contains zero secrets, and paginates via keyset cursor.
+            st, _, aud = h.admin_get("/api/audit?limit=100")
+            assert st == 200 and len(aud["events"]) >= 10, aud
+            aud_json = json.dumps(aud)
+            for secret_val in (muse_token, local_token, instinct_token, rotated["token"], h.reg_token):
+                assert secret_val not in aud_json
+            event_names = {e["event"] for e in aud["events"]}
+            for expected in ("agent.minted", "agent.registered", "invite.created", "invite.claimed", "agent.activated", "agent.revoked", "agent.scope_changed", "agent.token_rotated", "task.cancelled"):
+                assert expected in event_names, (expected, event_names)
+
+            # Emergency revoke all external agents revokes external agents & invites, leaving local session intact!
+            st, _, emerg = h.admin_post("/api/revoke-all-external", {})
+            assert st == 200 and emerg["revoked_agents"] >= 1, emerg
+            assert h.api_post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, token=rotated["token"])[0] == 401
+            assert h.api_post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, token=local_token)[0] == 200
 
             # 10. Never-activated pending agent cancelled via Admin UI frees the name!
             pend_inv = h.invite("receive")

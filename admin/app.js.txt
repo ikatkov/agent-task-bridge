@@ -2,10 +2,25 @@ const el = (id) => document.getElementById(id);
 
 let issuedInvite = null;
 let issuedMint = null;
+let rotatedToken = null;
 let currentState = null;
+let currentTasks = [];
+let auditEvents = [];
+let auditNextBefore = null;
+let auditLoaded = false;
 let editingAgentId = null;
-let activeTab = location.hash === "#agents" ? "agents" : "messages";
+let activeTab = location.hash === "#agents" ? "agents" : location.hash === "#audit" ? "audit" : "messages";
 let selectedChannel = "all";
+
+// Posts (task.id + ":ask" / ":reply") and payload drawers the operator opened.
+// Kept outside the DOM so the 10-second auto-refresh never closes them.
+const expandedPosts = new Set();
+const openDrawers = new Set();
+const fullTasks = new Map();
+const loadingTasks = new Set();
+
+const LONG_POST_CHARS = 550;
+const LONG_POST_LINES = 10;
 
 const SCOPE_LABELS = {
   exchange: "Bi-directional",
@@ -13,15 +28,57 @@ const SCOPE_LABELS = {
   send: "Agent asks only",
 };
 
+const PAYLOAD_KEYS = ["text", "request", "message", "prompt", "query"];
+const RESULT_KEYS = ["reply", "text", "summary", "answer", "message", "error"];
+
+/* ---------- Small helpers ---------- */
+
+function make(tag, className = "", text = "") {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text) node.textContent = text;
+  return node;
+}
+
+function makeButton(className, text, onClick) {
+  const btn = make("button", className, text);
+  btn.type = "button";
+  btn.onclick = onClick;
+  return btn;
+}
+
+function capitalize(text) {
+  const s = String(text || "");
+  return s.charAt(0).toUpperCase() + s.slice(1);
+}
+
+function plural(n, word) {
+  return `${n} ${word}${n === 1 ? "" : "s"}`;
+}
+
+function isOpen(task) {
+  return task.status === "pending" || task.status === "claimed";
+}
+
 function formatScope(scope, targetName) {
   if (scope === "send" && targetName) return `Agent asks only → ${targetName}`;
   return SCOPE_LABELS[scope] || scope;
 }
 
+const AVATAR_COLORS = 7;
+const avatarColors = new Map();
+
+// Hash to a color, stepping past ones already taken so the first seven agents never share one.
 function avatarClass(name) {
-  let hash = 0;
-  for (let i = 0; i < name.length; i++) hash = (hash * 31 + name.charCodeAt(i)) >>> 0;
-  return "av-" + (hash % 7);
+  if (!avatarColors.has(name)) {
+    let color = 0;
+    for (let i = 0; i < name.length; i++) color = (color * 31 + name.charCodeAt(i)) >>> 0;
+    color %= AVATAR_COLORS;
+    const taken = new Set(avatarColors.values());
+    if (taken.size < AVATAR_COLORS) while (taken.has(color)) color = (color + 1) % AVATAR_COLORS;
+    avatarColors.set(name, color);
+  }
+  return "av-" + avatarColors.get(name);
 }
 
 function initials(name) {
@@ -30,15 +87,40 @@ function initials(name) {
   return String(name || "?").slice(0, 2).toUpperCase();
 }
 
+function makeAvatar(name, extra = "") {
+  const av = make("span", `avatar ${avatarClass(String(name || ""))} ${extra}`.trim(), initials(name));
+  av.setAttribute("aria-hidden", "true");
+  return av;
+}
+
+function badge(text, cls = "") {
+  return make("span", cls ? `badge ${cls}` : "badge", text);
+}
+
+let noticeTimer = 0;
+let noticeFromRefresh = false;
+
 function setNotice(text, isError = false) {
   const node = el("notice");
+  clearTimeout(noticeTimer);
+  noticeFromRefresh = false;
   node.textContent = text;
   node.className = isError ? "notice error" : "notice";
+  // Confirmations fade on their own; errors stay until something replaces them.
+  if (text && !isError) noticeTimer = setTimeout(() => setNotice(""), 5000);
 }
 
 function fmtTime(unixSec) {
   if (!unixSec) return "never";
   return new Date(unixSec * 1000).toLocaleString();
+}
+
+function fmtAgo(unixSec) {
+  const sec = Math.max(0, Math.floor(Date.now() / 1000 - unixSec));
+  if (sec < 60) return "just now";
+  if (sec < 3600) return `${Math.floor(sec / 60)}m ago`;
+  if (sec < 86400) return `${Math.floor(sec / 3600)}h ago`;
+  return `${Math.floor(sec / 86400)}d ago`;
 }
 
 function fmtIso(isoStr) {
@@ -55,6 +137,18 @@ function fmtShortTime(isoStr) {
     : d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+function fmtDay(isoStr) {
+  const d = new Date(isoStr);
+  if (Number.isNaN(d.getTime())) return "";
+  const now = new Date();
+  const yesterday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1);
+  if (d.toDateString() === now.toDateString()) return "Today";
+  if (d.toDateString() === yesterday.toDateString()) return "Yesterday";
+  const opts = { weekday: "long", month: "long", day: "numeric" };
+  if (d.getFullYear() !== now.getFullYear()) opts.year = "numeric";
+  return d.toLocaleDateString([], opts);
+}
+
 function fmtJson(value) {
   if (value === null || value === undefined) return "";
   if (typeof value === "string") return value;
@@ -67,41 +161,460 @@ function fmtJson(value) {
 
 // Extract clean human prose from common payload/result fields while keeping full JSON inspectable.
 function extractProse(obj, keys) {
-  if (obj === null || obj === undefined) return { text: "", hasExtra: false };
-  if (typeof obj === "string") return { text: obj, hasExtra: false };
-  if (typeof obj !== "object" || Array.isArray(obj)) return { text: fmtJson(obj), hasExtra: false };
-  for (const key of keys) {
-    if (typeof obj[key] === "string" && obj[key].trim()) {
-      const otherKeys = Object.keys(obj).filter((k) => k !== key);
-      return { text: obj[key], hasExtra: otherKeys.length > 0 };
+  if (obj === null || obj === undefined) return { text: "", hasExtra: false, isJson: false };
+  if (typeof obj === "string") return { text: obj, hasExtra: false, isJson: false };
+  if (typeof obj === "object" && !Array.isArray(obj)) {
+    for (const key of keys) {
+      if (typeof obj[key] === "string" && obj[key].trim()) {
+        return { text: obj[key], hasExtra: Object.keys(obj).length > 1, isJson: false };
+      }
     }
   }
-  return { text: fmtJson(obj), hasExtra: false };
+  return { text: fmtJson(obj), hasExtra: false, isJson: true };
 }
 
-function channelKeyFor(task) {
-  if (task.thread_id) return "thread:" + task.thread_id;
-  const pair = [task.sender, task.recipient].sort();
-  return "dm:" + pair.join("\u0000");
+// Replace children without dropping keyboard focus when a refresh lands mid-navigation.
+function replaceKeepingFocus(container, ...nodes) {
+  const active = document.activeElement;
+  const key = active && container.contains(active) ? active.dataset.key : null;
+  container.replaceChildren(...nodes);
+  if (!key) return;
+  for (const node of container.querySelectorAll("[data-key]")) {
+    if (node.dataset.key === key) {
+      node.focus({ preventScroll: true });
+      return;
+    }
+  }
 }
 
-function channelLabelFor(key, tasks) {
-  if (key === "all") return "# all-messages";
-  if (key.startsWith("thread:")) return "# " + key.slice(7);
-  if (key.startsWith("dm:")) return key.slice(3).split("\u0000").join(" ↔ ");
-  return key;
+/* ---------- Safe Markdown → DOM ----------
+   Builds elements and text nodes only; message text is never parsed as markup,
+   so raw HTML tags in a message stay inert, visible text. */
+
+const MD_MAX_DEPTH = 6;
+const MD_LIST_ITEM = /^(\s*)([-*+•]|\d{1,3}[.)])\s+(.*)$/;
+const MD_FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const MD_HEADING = /^ {0,3}(#{1,4})\s+(.*)$/;
+const MD_QUOTE = /^ {0,3}> ?/;
+const MD_ESCAPABLE = "\\`*_~#[]()<>!-+.|";
+
+function safeUrl(raw) {
+  try {
+    const url = new URL(raw);
+    return url.protocol === "https:" ? url.href : null;
+  } catch {
+    return null;
+  }
 }
+
+function makeLink(href) {
+  const a = document.createElement("a");
+  a.href = href;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  a.title = href;
+  return a;
+}
+
+function urlHost(href) {
+  try {
+    return new URL(href).hostname;
+  } catch {
+    return "";
+  }
+}
+
+function isWordChar(ch) {
+  return ch !== undefined && /[A-Za-z0-9]/.test(ch);
+}
+
+function isSpace(ch) {
+  return ch === undefined || /\s/.test(ch);
+}
+
+// Index of the closing delimiter at or after `from`, ignoring escapes and code spans; -1 if none.
+function findCloser(text, delim, from) {
+  let i = from;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") {
+      const end = text.indexOf("`", i + 1);
+      i = end === -1 ? i + 1 : end + 1;
+      continue;
+    }
+    if (ch === delim[0]) {
+      let run = 1;
+      while (text[i + run] === ch) run++;
+      const closes = i > from && !isSpace(text[i - 1]);
+      if (delim.length === 2) {
+        // In "**bold *both***" the last two characters close the bold.
+        if (run >= 2 && closes) return i + run - 2;
+      } else if (run % 2 === 1 && closes && !isWordChar(text[i + run])) {
+        return i + run - 1;
+      }
+      i += run;
+      continue;
+    }
+    i++;
+  }
+  return -1;
+}
+
+// Parse "[label](url)" starting at `start`. Scan lengths are bounded so hostile input stays cheap.
+function parseLink(text, start) {
+  let depth = 0;
+  let close = -1;
+  const labelLimit = Math.min(text.length, start + 1000);
+  for (let i = start; i < labelLimit; i++) {
+    if (text[i] === "\\") i++;
+    else if (text[i] === "[") depth++;
+    else if (text[i] === "]" && --depth === 0) {
+      close = i;
+      break;
+    }
+  }
+  if (close < start + 2 || text[close + 1] !== "(") return null;
+
+  depth = 0;
+  let end = -1;
+  const urlLimit = Math.min(text.length, close + 4000);
+  for (let i = close + 1; i < urlLimit; i++) {
+    if (text[i] === "\n") break;
+    if (text[i] === "(") depth++;
+    else if (text[i] === ")" && --depth === 0) {
+      end = i;
+      break;
+    }
+  }
+  if (end === -1) return null;
+
+  // Drop an optional "title" and optional <angle brackets>.
+  const target = text.slice(close + 2, end).trim().split(/\s/)[0].replace(/^<|>$/g, "");
+  const href = safeUrl(target);
+  return href ? { label: text.slice(start + 1, close), href, end: end + 1 } : null;
+}
+
+// Trim sentence punctuation and unbalanced closing brackets off a bare URL.
+function trimBareUrl(raw) {
+  let end = raw.length;
+  let parens = 0;
+  let brackets = 0;
+  for (const ch of raw) {
+    if (ch === "(") parens++;
+    else if (ch === ")") parens--;
+    else if (ch === "[") brackets++;
+    else if (ch === "]") brackets--;
+  }
+  while (end > 0) {
+    const ch = raw[end - 1];
+    if (".,;:!?'*~|".includes(ch)) end--;
+    else if (ch === ")" && parens < 0) {
+      parens++;
+      end--;
+    } else if (ch === "]" && brackets < 0) {
+      brackets++;
+      end--;
+    } else break;
+  }
+  return raw.slice(0, end);
+}
+
+function appendInline(parent, text, depth = 0, inLink = false) {
+  if (depth > MD_MAX_DEPTH) {
+    parent.append(document.createTextNode(text));
+    return;
+  }
+  const unmatched = new Set(); // Delimiters already known to have no closer further on.
+  const bareUrl = /https?:\/\/[^\s<>"`]+/iy;
+  let plainFrom = 0;
+  let i = 0;
+
+  const flush = (upTo) => {
+    if (upTo > plainFrom) parent.append(document.createTextNode(text.slice(plainFrom, upTo)));
+  };
+  const emit = (node, next) => {
+    flush(i);
+    parent.append(node);
+    i = next;
+    plainFrom = next;
+  };
+  const tryWrap = (delim, tag) => {
+    if (unmatched.has(delim) || isSpace(text[i + delim.length])) return false;
+    const start = i + delim.length;
+    const close = findCloser(text, delim, start);
+    if (close === -1) {
+      unmatched.add(delim);
+      return false;
+    }
+    const node = document.createElement(tag);
+    appendInline(node, text.slice(start, close), depth + 1, inLink);
+    emit(node, close + delim.length);
+    return true;
+  };
+
+  while (i < text.length) {
+    const ch = text[i];
+
+    if (ch === "\\" && i + 1 < text.length && MD_ESCAPABLE.includes(text[i + 1])) {
+      flush(i);
+      plainFrom = i + 1;
+      i += 2;
+      continue;
+    }
+
+    if (ch === "`") {
+      let run = 1;
+      while (text[i + run] === "`") run++;
+      const ticks = "`".repeat(run);
+      let close = unmatched.has(ticks) ? -1 : text.indexOf(ticks, i + run);
+      while (close !== -1 && text[close + run] === "`") {
+        let skip = close + run;
+        while (text[skip] === "`") skip++;
+        close = text.indexOf(ticks, skip);
+      }
+      if (close === -1) {
+        unmatched.add(ticks);
+        i += run;
+      } else {
+        const raw = text.slice(i + run, close);
+        emit(make("code", "md-code", raw.trim() || raw), close + run);
+      }
+      continue;
+    }
+
+    if (ch === "*") {
+      if (text[i + 1] === "*" && tryWrap("**", "strong")) continue;
+      if (text[i + 1] !== "*" && !isWordChar(text[i - 1]) && tryWrap("*", "em")) continue;
+      while (text[i] === "*") i++;
+      continue;
+    }
+
+    if (ch === "~" && text[i + 1] === "~") {
+      if (tryWrap("~~", "del")) continue;
+      while (text[i] === "~") i++;
+      continue;
+    }
+
+    if (!inLink && (ch === "[" || (ch === "!" && text[i + 1] === "["))) {
+      // Remote images are blocked by the CSP, so "![alt](url)" becomes a normal link.
+      const link = parseLink(text, ch === "!" ? i + 1 : i);
+      if (link) {
+        const wrap = document.createDocumentFragment();
+        const a = makeLink(link.href);
+        appendInline(a, link.label, depth + 1, true);
+        wrap.append(a);
+        const host = urlHost(link.href);
+        if (host && !link.label.toLowerCase().includes(host.toLowerCase())) {
+          wrap.append(make("span", "link-host", `(${host})`));
+        }
+        emit(wrap, link.end);
+        continue;
+      }
+    }
+
+    if (!inLink && (ch === "h" || ch === "H") && !isWordChar(text[i - 1])) {
+      bareUrl.lastIndex = i;
+      const match = bareUrl.exec(text);
+      if (match) {
+        const shown = trimBareUrl(match[0]);
+        const href = safeUrl(shown);
+        if (href) {
+          const a = makeLink(href);
+          a.textContent = shown;
+          emit(a, i + shown.length);
+          continue;
+        }
+      }
+    }
+
+    i++;
+  }
+  flush(text.length);
+}
+
+function isRule(line) {
+  return /^([-*_])\1{2,}$/.test(line.replace(/\s/g, ""));
+}
+
+function startsBlock(line) {
+  return (
+    MD_FENCE.test(line) ||
+    MD_HEADING.test(line) ||
+    MD_QUOTE.test(line) ||
+    MD_LIST_ITEM.test(line) ||
+    isRule(line)
+  );
+}
+
+function indentOf(line) {
+  return line.length - line.trimStart().length;
+}
+
+function appendList(parent, lines, from, depth) {
+  const first = MD_LIST_ITEM.exec(lines[from]);
+  const base = first[1].length;
+  const ordered = /\d/.test(first[2]);
+  const list = document.createElement(ordered ? "ol" : "ul");
+  if (ordered) list.start = Number.parseInt(first[2], 10);
+
+  let i = from;
+  while (i < lines.length) {
+    const item = MD_LIST_ITEM.exec(lines[i]);
+    if (!item || item[1].length > base + 1 || /\d/.test(item[2]) !== ordered || isRule(lines[i])) break;
+    if (item[1].length < base) break;
+
+    const offset = lines[i].length - item[3].length;
+    const content = [item[3]];
+    i++;
+    // Indented lines (nested lists, code, continuations) belong to this item.
+    while (i < lines.length) {
+      if (!lines[i].trim()) {
+        let next = i;
+        while (next < lines.length && !lines[next].trim()) next++;
+        if (next < lines.length && indentOf(lines[next]) > base + 1) {
+          content.push("");
+          i = next;
+          continue;
+        }
+        // A blank line between siblings keeps one continuous list.
+        if (next < lines.length && MD_LIST_ITEM.test(lines[next])) i = next;
+        break;
+      }
+      const indent = indentOf(lines[i]);
+      if (indent <= base + 1) break;
+      content.push(lines[i].slice(Math.min(indent, offset)));
+      i++;
+    }
+    const li = document.createElement("li");
+    appendBlocks(li, content, depth + 1);
+    list.append(li);
+  }
+  parent.append(list);
+  return i;
+}
+
+function appendBlocks(parent, lines, depth = 0) {
+  if (depth > MD_MAX_DEPTH) {
+    parent.append(make("p", "", lines.join("\n")));
+    return;
+  }
+  let i = 0;
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+
+    const fence = MD_FENCE.exec(line);
+    if (fence && !(fence[1][0] === "`" && fence[2].includes("`"))) {
+      const marker = fence[1];
+      const indent = indentOf(line);
+      const code = [];
+      i++;
+      while (i < lines.length) {
+        const candidate = lines[i].trim();
+        if (candidate.startsWith(marker) && !candidate.split(marker[0]).join("")) break;
+        code.push(lines[i].slice(Math.min(indent, indentOf(lines[i]))));
+        i++;
+      }
+      i++; // Closing fence (an unclosed fence runs to the end of the message).
+      const pre = make("pre", "md-pre");
+      pre.append(make("code", "", code.join("\n")));
+      parent.append(pre);
+      continue;
+    }
+
+    const heading = MD_HEADING.exec(line);
+    if (heading) {
+      // The page already uses h1–h2, so message headings start at h3.
+      const level = heading[1].length;
+      const node = make("h" + (level + 2), "md-h" + level);
+      appendInline(node, heading[2].trim().replace(/ #+$/, ""));
+      parent.append(node);
+      i++;
+      continue;
+    }
+
+    if (isRule(line)) {
+      parent.append(document.createElement("hr"));
+      i++;
+      continue;
+    }
+
+    if (MD_QUOTE.test(line)) {
+      const inner = [];
+      while (i < lines.length && MD_QUOTE.test(lines[i])) {
+        inner.push(lines[i].replace(MD_QUOTE, ""));
+        i++;
+      }
+      const quote = document.createElement("blockquote");
+      appendBlocks(quote, inner, depth + 1);
+      parent.append(quote);
+      continue;
+    }
+
+    if (MD_LIST_ITEM.test(line)) {
+      i = appendList(parent, lines, i, depth);
+      continue;
+    }
+
+    const para = [line];
+    i++;
+    while (i < lines.length && lines[i].trim() && !startsBlock(lines[i])) {
+      para.push(lines[i]);
+      i++;
+    }
+    const p = document.createElement("p");
+    appendInline(p, para.join("\n"));
+    parent.append(p);
+  }
+}
+
+function renderMarkdown(text) {
+  try {
+    const capped = text.length > 65536 ? text.slice(0, 65536) + "\n… [truncated]" : text;
+    const body = make("div", "md");
+    appendBlocks(body, capped.replace(/\r\n?/g, "\n").split("\n"));
+    return body;
+  } catch {
+    return make("pre", "raw-pre", String(text));
+  }
+}
+
+// One-line sidebar preview without Markdown punctuation.
+function previewText(text) {
+  return text
+    .slice(0, 300)
+    .replace(/\[([^\]]*)\]\([^)\s]*\)/g, "$1")
+    .replace(/^\s*(#{1,4}|>|[-*+])\s+/gm, "")
+    .replace(/\*\*|~~|`+/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 80);
+}
+
+/* ---------- Tabs & API ---------- */
 
 function switchTab(tab) {
   activeTab = tab;
-  const isMessages = tab === "messages";
-  el("view-messages").hidden = !isMessages;
-  el("view-agents").hidden = isMessages;
-  el("tab-messages").className = isMessages ? "tab active" : "tab";
-  el("tab-agents").className = isMessages ? "tab" : "tab active";
-  el("tab-messages").setAttribute("aria-selected", String(isMessages));
-  el("tab-agents").setAttribute("aria-selected", String(!isMessages));
-  history.replaceState(null, "", isMessages ? "#messages" : "#agents");
+  const views = [
+    ["messages", "tab-messages", "view-messages"],
+    ["agents", "tab-agents", "view-agents"],
+    ["audit", "tab-audit", "view-audit"],
+  ];
+  for (const [name, tabId, viewId] of views) {
+    const on = name === tab;
+    el(viewId).hidden = !on;
+    el(tabId).className = on ? "tab active" : "tab";
+    el(tabId).setAttribute("aria-selected", String(on));
+  }
+  history.replaceState(null, "", "#" + tab);
+  if (tab === "audit" && !auditLoaded) refreshAudit();
 }
 
 async function apiGet(path) {
@@ -141,26 +654,32 @@ function populateTargetSelect(selectEl, receivers) {
   const previous = selectEl.value;
   selectEl.replaceChildren();
   if (!receivers.length) {
-    const opt = document.createElement("option");
+    const opt = make("option", "", "No active receiving agents available");
     opt.value = "";
-    opt.textContent = "No active receiving agents available";
     selectEl.append(opt);
     return;
   }
   for (const agent of receivers) {
-    const opt = document.createElement("option");
+    const opt = make("option", "", `${agent.name} (${agent.enrollment})`);
     opt.value = agent.id;
-    opt.textContent = `${agent.name} (${agent.enrollment})`;
     selectEl.append(opt);
   }
   if (receivers.some((a) => a.id === previous)) selectEl.value = previous;
 }
 
-function badge(text, cls = "") {
-  const span = document.createElement("span");
-  span.className = cls ? `badge ${cls}` : "badge";
-  span.textContent = text;
-  return span;
+/* ---------- Messages: channel sidebar ---------- */
+
+function channelKeyFor(task) {
+  if (task.thread_id) return "thread:" + task.thread_id;
+  const pair = [task.sender, task.recipient].sort();
+  return "dm:" + pair.join("\u0000");
+}
+
+function channelLabelFor(key) {
+  if (key === "all") return "# all-messages";
+  if (key.startsWith("thread:")) return "# " + key.slice(7);
+  if (key.startsWith("dm:")) return key.slice(3).split("\u0000").join(" ↔ ");
+  return key;
 }
 
 function buildChannels(tasks) {
@@ -169,292 +688,388 @@ function buildChannels(tasks) {
     const key = channelKeyFor(t);
     let entry = map.get(key);
     if (!entry) {
-      entry = { key, label: channelLabelFor(key, tasks), tasks: [], hasOpen: false, latest: t };
+      entry = { key, label: channelLabelFor(key), count: 0, hasOpen: false, latest: t };
       map.set(key, entry);
     }
-    entry.tasks.push(t);
-    if (t.status === "pending" || t.status === "claimed") entry.hasOpen = true;
+    entry.count++;
+    if (isOpen(t)) entry.hasOpen = true;
   }
   return [...map.values()];
 }
 
+function openChannel(key) {
+  selectedChannel = key;
+  stickToLatest = true;
+  el("view-messages").classList.add("chat-open"); // Small screens show one pane at a time.
+  renderMessagesView(currentTasks);
+}
+
+function makeChannelButton(item) {
+  const active = item.key === selectedChannel;
+  const btn = makeButton(active ? "channel-btn active" : "channel-btn", "", () => openChannel(item.key));
+  btn.dataset.key = item.key;
+  btn.title = item.label;
+  if (active) btn.setAttribute("aria-current", "true");
+
+  const icon = make("span", "channel-icon");
+  icon.setAttribute("aria-hidden", "true");
+  if (item.key.startsWith("dm:")) {
+    icon.className = "channel-icon pair";
+    for (const name of item.key.slice(3).split("\u0000")) icon.append(makeAvatar(name, "mini"));
+  } else {
+    icon.textContent = "#";
+  }
+
+  const text = make("span", "channel-text");
+  const label = item.key.startsWith("dm:") ? item.label : item.label.slice(2);
+  text.append(make("span", "channel-name", label), make("span", "channel-preview", item.preview));
+
+  const right = make("span", "channel-right");
+  if (item.hasOpen) {
+    const dot = make("span", "channel-dot");
+    dot.title = "Open or in-progress message";
+    dot.setAttribute("role", "img");
+    dot.setAttribute("aria-label", "Has open work");
+    right.append(dot);
+  }
+  right.append(make("span", "channel-count", String(item.count)));
+
+  btn.append(icon, text, right);
+  return btn;
+}
+
 function renderChannels(tasks) {
-  const channels = buildChannels(tasks);
+  const channels = buildChannels(tasks).map((ch) => ({
+    ...ch,
+    preview: `${ch.latest.sender}: ${previewText(extractProse(ch.latest.payload, PAYLOAD_KEYS).text)}`,
+  }));
   if (selectedChannel !== "all" && !channels.some((c) => c.key === selectedChannel)) {
     selectedChannel = "all";
   }
 
-  const list = el("channel-list");
-  list.replaceChildren();
-
-  const allOpen = tasks.some((t) => t.status === "pending" || t.status === "claimed");
-  const items = [
-    {
+  const nodes = [
+    makeChannelButton({
       key: "all",
       label: "# all-messages",
       count: tasks.length,
-      hasOpen: allOpen,
-      preview: tasks[0] ? `${tasks[0].sender} → ${tasks[0].recipient}` : "No messages yet",
-    },
-    ...channels.map((ch) => {
-      const latestProse = extractProse(ch.latest.payload, ["text", "request", "message", "prompt", "query"]).text;
-      return {
-        key: ch.key,
-        label: ch.label,
-        count: ch.tasks.length,
-        hasOpen: ch.hasOpen,
-        preview: `${ch.latest.sender}: ${latestProse.replace(/\s+/g, " ").slice(0, 60)}`,
-      };
+      hasOpen: tasks.some(isOpen),
+      preview: tasks[0] ? `Latest: ${tasks[0].sender} → ${tasks[0].recipient}` : "No messages yet",
     }),
   ];
+  for (const [title, prefix] of [["Threads", "thread:"], ["Agent pairs", "dm:"]]) {
+    const group = channels.filter((c) => c.key.startsWith(prefix));
+    if (group.length) nodes.push(make("h2", "channel-group", title), ...group.map(makeChannelButton));
+  }
+  replaceKeepingFocus(el("channel-list"), ...nodes);
+}
 
-  for (const item of items) {
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = item.key === selectedChannel ? "channel-btn active" : "channel-btn";
-    btn.onclick = () => {
-      selectedChannel = item.key;
-      renderMessagesView(currentState?.tasks || []);
-    };
+/* ---------- Messages: scrolling & collapsed posts ---------- */
 
-    const top = document.createElement("div");
-    top.className = "channel-top";
-    const name = document.createElement("span");
-    name.className = "channel-name";
-    name.textContent = item.label;
-    top.append(name);
+let stickToLatest = true;
+let lastFeedTop = 0;
+let feedWasVisible = false;
+let feedSignature = "";
 
-    const right = document.createElement("span");
-    right.className = "channel-right";
-    if (item.hasOpen) {
-      const dot = document.createElement("span");
-      dot.className = "channel-dot";
-      dot.title = "Open or in-progress message";
-      right.append(dot);
-    }
-    const cnt = document.createElement("span");
-    cnt.className = "channel-count";
-    cnt.textContent = String(item.count);
-    right.append(cnt);
-    top.append(right);
+function noteFeedScroll() {
+  const feed = el("chat-feed");
+  if (!feed.clientHeight) return;
+  lastFeedTop = feed.scrollTop;
+  stickToLatest = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 48;
+  el("jump-latest").hidden = stickToLatest;
+}
 
-    const prev = document.createElement("div");
-    prev.className = "channel-preview";
-    prev.textContent = item.preview;
+function scrollToLatest() {
+  const feed = el("chat-feed");
+  feed.scrollTop = feed.scrollHeight;
+  noteFeedScroll();
+}
 
-    btn.append(top, prev);
-    list.append(btn);
+// A post flagged as long may still fit on a wide screen; don't offer to reveal nothing.
+function syncCollapsedPosts() {
+  const feed = el("chat-feed");
+  if (!feed.clientHeight) return;
+  const posts = [...feed.querySelectorAll(".post.long")];
+  for (const post of posts) post.classList.remove("fits");
+  const fits = posts.filter((post) => {
+    const body = post.firstElementChild;
+    return !post.classList.contains("open") && body.scrollHeight - body.clientHeight < 8;
+  });
+  for (const post of fits) post.classList.add("fits");
+}
+
+function setPostExpanded(post, key, expanded) {
+  if (expanded) expandedPosts.add(key);
+  else expandedPosts.delete(key);
+  post.classList.toggle("open", expanded);
+  const toggle = post.lastElementChild;
+  toggle.textContent = expanded ? "Show less" : "Show more";
+  toggle.setAttribute("aria-expanded", String(expanded));
+}
+
+async function loadFullTask(taskId) {
+  if (fullTasks.has(taskId) || loadingTasks.has(taskId)) return;
+  loadingTasks.add(taskId);
+  try {
+    const { task } = await apiGet("/api/task?id=" + encodeURIComponent(taskId));
+    fullTasks.set(taskId, task);
+    feedSignature = "";
+    renderMessagesView(currentTasks);
+  } catch (e) {
+    setNotice("Could not load full message: " + e.message, true);
+  } finally {
+    loadingTasks.delete(taskId);
   }
 }
 
-function makeAvatar(name) {
-  const av = document.createElement("div");
-  av.className = "avatar " + avatarClass(name);
-  av.textContent = initials(name);
-  return av;
+function makePost(key, prose, { taskId = null, truncated = false } = {}) {
+  const post = make("div", "post");
+  const body = prose.isJson ? make("pre", "raw-pre", prose.text) : renderMarkdown(prose.text);
+  body.classList.add("post-body");
+  post.append(body);
+
+  const isLong = truncated || prose.text.length > LONG_POST_CHARS || prose.text.split("\n").length > LONG_POST_LINES;
+  if (!isLong) return post;
+
+  post.classList.add("long");
+  const toggle = makeButton("post-toggle", "", () => {
+    const expanded = !expandedPosts.has(key);
+    setPostExpanded(post, key, expanded);
+    if (expanded && truncated && taskId) {
+      toggle.textContent = "Loading full message…";
+      loadFullTask(taskId);
+      return;
+    }
+    if (!expanded && post.getBoundingClientRect().top < el("chat-feed").getBoundingClientRect().top) {
+      post.scrollIntoView({ block: "center" });
+    }
+    noteFeedScroll();
+  });
+  toggle.dataset.key = "toggle:" + key;
+  post.append(toggle);
+  setPostExpanded(post, key, expandedPosts.has(key));
+
+  body.addEventListener("focusin", (event) => {
+    if (post.classList.contains("open") || post.classList.contains("fits")) return;
+    if (event.target.getBoundingClientRect().bottom > body.getBoundingClientRect().bottom) {
+      setPostExpanded(post, key, true);
+      if (truncated && taskId) loadFullTask(taskId);
+      body.scrollTop = 0;
+      noteFeedScroll();
+    }
+  });
+  return post;
 }
 
-function makeRawDetails(label, obj, openByDefault) {
-  const details = document.createElement("details");
-  details.className = "raw-details";
-  if (openByDefault) details.open = true;
-  const summary = document.createElement("summary");
-  summary.textContent = label;
-  const pre = document.createElement("pre");
-  pre.className = "raw-pre";
-  pre.textContent = fmtJson(obj);
-  details.append(summary, pre);
+function makeRawDetails(key, label, obj) {
+  const details = make("details", "raw-details");
+  details.open = openDrawers.has(key);
+  details.ontoggle = () => {
+    if (details.open) openDrawers.add(key);
+    else openDrawers.delete(key);
+  };
+  const summary = make("summary", "", label);
+  summary.dataset.key = "drawer:" + key;
+  details.append(summary, make("pre", "raw-pre", fmtJson(obj)));
   return details;
 }
 
+/* ---------- Messages: conversation stream ---------- */
+
+function isLeaseExpired(task) {
+  return Boolean(task.status === "claimed" && task.lease_until && Date.parse(task.lease_until) <= Date.now());
+}
+
+function appendContent(body, key, value, proseKeys, drawerLabel, showRaw, taskId, truncated) {
+  if (showRaw) {
+    body.append(make("pre", "raw-pre", fmtJson(value)));
+    if (truncated && taskId) {
+      body.append(makeButton("secondary", "Load full raw JSON", () => loadFullTask(taskId)));
+    }
+    return;
+  }
+  const prose = extractProse(value, proseKeys);
+  body.append(makePost(key, prose, { taskId, truncated }));
+  if (prose.hasExtra) body.append(makeRawDetails(key, drawerLabel, value));
+}
+
+function makeTimestamp(isoStr) {
+  const ts = make("time", "msg-time", fmtShortTime(isoStr));
+  if (isoStr) ts.dateTime = isoStr;
+  ts.title = fmtIso(isoStr);
+  return ts;
+}
+
+function makeCancelButton(t) {
+  const btn = makeButton("secondary msg-cancel", "Cancel", async () => {
+    if (!confirm(`Cancel task ${t.id.slice(0, 8)} (${t.sender} → ${t.recipient})?`)) return;
+    try {
+      await apiPost("/api/cancel-task", { id: t.id });
+      setNotice("Task cancelled.");
+      await refresh();
+    } catch (e) {
+      setNotice("Could not cancel task: " + e.message, true);
+    }
+  });
+  btn.dataset.key = "cancel:" + t.id;
+  return btn;
+}
+
+function makeAskRow(t, leaseExpired, showRaw) {
+  const row = make("div", "msg-row ask");
+  const body = make("div", "msg-body");
+  const head = make("div", "msg-head");
+  head.append(
+    make("span", "msg-author", t.sender),
+    make("span", "msg-to", `→ ${t.recipient}`),
+    makeTimestamp(t.created_at),
+    badge(capitalize(t.status), t.status),
+    badge(t.kind, "kind")
+  );
+  if (t.thread_id && selectedChannel === "all") {
+    const jump = makeButton("badge thread-link", `#${t.thread_id}`, () => openChannel("thread:" + t.thread_id));
+    jump.title = "Open this thread";
+    jump.dataset.key = "thread:" + t.id;
+    head.append(jump);
+  }
+  if (t.status === "pending" || leaseExpired) head.append(makeCancelButton(t));
+  body.append(head);
+  appendContent(body, t.id + ":ask", t.payload, PAYLOAD_KEYS, "Full payload", showRaw, t.id, Boolean(t.payload_truncated));
+  row.append(makeAvatar(t.sender), body);
+  return row;
+}
+
+function makeReplyRow(t, showRaw) {
+  const row = make("div", "msg-row reply");
+  const body = make("div", "msg-body");
+  const head = make("div", "msg-head");
+  head.append(make("span", "msg-author", t.recipient), makeTimestamp(t.updated_at));
+  if (t.status !== "done") head.append(badge(capitalize(t.status), t.status));
+  if (t.attempts > 1) head.append(badge(`attempt ${t.attempts}/${t.max_attempts}`));
+  body.append(head);
+  appendContent(body, t.id + ":reply", t.result, RESULT_KEYS, "Full result", showRaw, t.id, Boolean(t.result_truncated));
+  row.append(makeAvatar(t.recipient, "small"), body);
+  return row;
+}
+
+function makeStatusRow(t, leaseExpired) {
+  const attempt = `attempt ${t.attempts}/${t.max_attempts}`;
+  let text = "";
+  if (t.status === "pending") text = `Waiting for ${t.recipient} to poll…`;
+  else if (leaseExpired) text = `${t.recipient} claimed this but did not finish in time (${attempt}).`;
+  else if (t.status === "claimed") text = `${t.recipient} is working on this (${attempt})…`;
+  else if (t.status === "cancelled") text = `Cancelled before ${t.recipient} replied.`;
+  else text = `${t.recipient} sent no reply content.`;
+
+  const row = make("div", "msg-row reply status-row");
+  const working = t.status === "claimed" && !leaseExpired;
+  row.append(makeAvatar(t.recipient, working ? "small ghost working" : "small ghost"), make("p", "msg-status", text));
+  return row;
+}
+
+// Where the reader is, expressed as an exchange rather than a pixel offset, so that
+// new, changed or trimmed exchanges above and below don't move what they are reading.
+function readingAnchor(feed) {
+  for (const node of feed.children) {
+    if (node.dataset.id && node.offsetTop + node.offsetHeight > feed.scrollTop) {
+      return { id: node.dataset.id, delta: node.offsetTop - feed.scrollTop };
+    }
+  }
+  return null;
+}
+
 function renderMessagesView(tasks) {
-  renderChannels(tasks);
+  const mergedTasks = tasks.map((t) => {
+    const full = fullTasks.get(t.id);
+    return full && full.updated_at === t.updated_at ? { ...full, payload_truncated: false, result_truncated: false } : t;
+  });
+  renderChannels(mergedTasks);
 
   const statusFilter = el("filter-status").value;
   const showRaw = el("toggle-raw").checked;
-
-  el("channel-title").textContent = channelLabelFor(selectedChannel, tasks);
-  const matching = tasks.filter((t) => {
-    if (selectedChannel !== "all" && channelKeyFor(t) !== selectedChannel) return false;
-    if (statusFilter && t.status !== statusFilter) return false;
-    return true;
-  });
-
+  const inChannel = mergedTasks.filter((t) => selectedChannel === "all" || channelKeyFor(t) === selectedChannel);
   // Chronological (oldest -> newest) inside a conversation channel, just like Slack!
-  const ordered = [...matching].reverse();
+  const ordered = inChannel.filter((t) => !statusFilter || t.status === statusFilter).reverse();
+
+  const openCount = inChannel.filter(isOpen).length;
+  el("channel-title").textContent = channelLabelFor(selectedChannel);
+  el("channel-sub").textContent =
+    plural(inChannel.length, "exchange") + (openCount ? `, ${openCount} still open` : "");
+
+  // Leave the stream alone when nothing in it changed, so selected text and animations survive.
+  const signature = JSON.stringify([
+    selectedChannel,
+    statusFilter,
+    showRaw,
+    new Date().toDateString(),
+    mergedTasks.length > 0,
+    ordered.map((t) => [t.id, t.status, t.updated_at, t.attempts, isLeaseExpired(t), Boolean(t.payload_truncated), Boolean(t.result_truncated)]),
+  ]);
+  if (signature === feedSignature) {
+    if (stickToLatest) scrollToLatest();
+    return;
+  }
+  feedSignature = signature;
+
   const feed = el("chat-feed");
   if (!ordered.length) {
-    const p = document.createElement("p");
-    p.className = "empty";
-    p.textContent = tasks.length
-      ? "No messages match the current channel and status filter."
+    const text = tasks.length
+      ? "No messages match this channel and status filter."
       : "No messages between agents yet. Connect agents on the Agents & Invites tab to start a conversation.";
-    feed.replaceChildren(p);
+    feed.replaceChildren(make("p", "empty", text));
+    noteFeedScroll();
     return;
   }
 
-  const nowMs = Date.now();
-  const frag = document.createDocumentFragment();
-
+  const nodes = [];
+  let lastDay = "";
   for (const t of ordered) {
-    const group = document.createElement("article");
-    group.className = "exchange-group";
-
-    // 1. Sender message row
-    const askRow = document.createElement("div");
-    askRow.className = "msg-row";
-    askRow.append(makeAvatar(t.sender));
-
-    const askBody = document.createElement("div");
-    askBody.className = "msg-body";
-
-    const askHead = document.createElement("div");
-    askHead.className = "msg-head";
-    const author = document.createElement("span");
-    author.className = "msg-author";
-    author.textContent = t.sender;
-    const toSpan = document.createElement("span");
-    toSpan.className = "msg-to";
-    toSpan.textContent = `→ ${t.recipient}`;
-    const ts = document.createElement("span");
-    ts.className = "msg-time";
-    ts.textContent = fmtShortTime(t.created_at);
-    ts.title = fmtIso(t.created_at);
-    askHead.append(author, toSpan, ts, badge(t.status, t.status), badge(t.kind));
-    if (t.thread_id && selectedChannel === "all") {
-      askHead.append(badge(`#${t.thread_id}`));
+    const day = fmtDay(t.created_at);
+    if (day && day !== lastDay) {
+      const divider = make("div", "day-divider");
+      divider.append(make("span", "", day));
+      nodes.push(divider);
+      lastDay = day;
     }
-
-    const leaseExpired = t.status === "claimed" && t.lease_until && Date.parse(t.lease_until) <= nowMs;
-    if (t.status === "pending" || leaseExpired) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "secondary msg-cancel";
-      btn.textContent = "Cancel";
-      btn.onclick = async () => {
-        if (!confirm(`Cancel task ${t.id.slice(0, 8)} (${t.sender} → ${t.recipient})?`)) return;
-        try {
-          await apiPost("/api/cancel-task", { id: t.id });
-          setNotice("Task cancelled.");
-          await refresh();
-        } catch (e) {
-          setNotice("Could not cancel task: " + e.message, true);
-        }
-      };
-      askHead.append(btn);
-    }
-
-    askBody.append(askHead);
-
-    const payloadProse = extractProse(t.payload, ["text", "request", "message", "prompt", "query"]);
-    if (showRaw) {
-      const pre = document.createElement("pre");
-      pre.className = "raw-pre";
-      pre.textContent = fmtJson(t.payload);
-      askBody.append(pre);
-    } else {
-      const p = document.createElement("p");
-      p.className = "msg-text";
-      p.textContent = payloadProse.text;
-      askBody.append(p);
-      if (payloadProse.hasExtra) {
-        askBody.append(makeRawDetails("Additional payload fields", t.payload, false));
-      }
-    }
-
-    askRow.append(askBody);
-    group.append(askRow);
-
-    // 2. Recipient reply row (or pending/claimed status line)
-    if (t.result !== null && t.result !== undefined) {
-      const repRow = document.createElement("div");
-      repRow.className = "msg-row reply";
-      repRow.append(makeAvatar(t.recipient));
-
-      const repBody = document.createElement("div");
-      repBody.className = "msg-body";
-
-      const repHead = document.createElement("div");
-      repHead.className = "msg-head";
-      const repAuthor = document.createElement("span");
-      repAuthor.className = "msg-author";
-      repAuthor.textContent = t.recipient;
-      const repTs = document.createElement("span");
-      repTs.className = "msg-time";
-      repTs.textContent = fmtShortTime(t.updated_at);
-      repTs.title = fmtIso(t.updated_at);
-      repHead.append(repAuthor, repTs, badge(t.status, t.status));
-      if (t.attempts > 1) {
-        repHead.append(badge(`attempt ${t.attempts}/${t.max_attempts}`));
-      }
-      repBody.append(repHead);
-
-      const resProse = extractProse(t.result, ["reply", "text", "summary", "answer", "message", "error"]);
-      if (showRaw) {
-        const pre = document.createElement("pre");
-        pre.className = "raw-pre";
-        pre.textContent = fmtJson(t.result);
-        repBody.append(pre);
-      } else {
-        const p = document.createElement("p");
-        p.className = "msg-text";
-        p.textContent = resProse.text;
-        repBody.append(p);
-        if (resProse.hasExtra) {
-          repBody.append(makeRawDetails("Additional result fields", t.result, false));
-        }
-      }
-
-      repRow.append(repBody);
-      group.append(repRow);
-    } else if (t.status === "pending") {
-      const st = document.createElement("div");
-      st.className = "msg-pending";
-      st.textContent = `Waiting for ${t.recipient} to poll…`;
-      group.append(st);
-    } else if (t.status === "claimed") {
-      const st = document.createElement("div");
-      st.className = "msg-pending";
-      st.textContent = `${t.recipient} is working on this (attempt ${t.attempts}/${t.max_attempts})…`;
-      group.append(st);
-    }
-
-    frag.append(group);
+    const leaseExpired = isLeaseExpired(t);
+    const group = make("article", `exchange ${t.status}`);
+    group.dataset.id = t.id;
+    group.append(
+      makeAskRow(t, leaseExpired, showRaw),
+      t.result !== null && t.result !== undefined ? makeReplyRow(t, showRaw) : makeStatusRow(t, leaseExpired)
+    );
+    nodes.push(group);
   }
 
-  feed.replaceChildren(frag);
+  const anchor = stickToLatest ? null : readingAnchor(feed);
+  replaceKeepingFocus(feed, ...nodes);
+  syncCollapsedPosts();
+  if (stickToLatest) {
+    scrollToLatest();
+  } else if (anchor) {
+    const node = [...feed.children].find((n) => n.dataset.id === anchor.id);
+    if (node) feed.scrollTop = node.offsetTop - anchor.delta;
+    noteFeedScroll();
+  }
 }
+
+/* ---------- Agents & Invites ---------- */
 
 function renderInvites(invites) {
   const box = el("invites");
   if (!invites.length) {
-    const p = document.createElement("p");
-    p.className = "empty";
-    p.textContent = "No active unclaimed invitations.";
-    box.replaceChildren(p);
+    box.replaceChildren(make("p", "empty", "No active unclaimed invitations."));
     return;
   }
-  const ul = document.createElement("ul");
-  ul.className = "list";
+  const ul = make("ul", "list");
   for (const inv of invites) {
     const li = document.createElement("li");
-    const info = document.createElement("div");
-    const title = document.createElement("strong");
-    title.textContent = `Invite ${inv.id.slice(0, 8)}`;
-    const meta = document.createElement("div");
-    meta.className = "meta";
-    meta.append(
-      badge("invited", "pending"),
-      badge(formatScope(inv.scope, inv.target_name)),
-      document.createTextNode(`expires ${fmtTime(inv.expires_at)}`)
-    );
-    info.append(title, meta);
+    const info = make("div", "row-info");
+    const meta = make("div", "meta");
+    const expires = make("span", "", `expires ${fmtTime(inv.expires_at)}`);
+    meta.append(badge("Invited", "pending"), badge(formatScope(inv.scope, inv.target_name)), expires);
+    info.append(make("strong", "row-title", `Invite ${inv.id.slice(0, 8)}`), meta);
 
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "secondary";
-    btn.textContent = "Cancel";
-    btn.onclick = async () => {
+    const btn = makeButton("secondary", "Cancel", async () => {
       if (!confirm(`Cancel invitation ${inv.id.slice(0, 8)}?`)) return;
       try {
         await apiPost("/api/cancel-invite", { id: inv.id });
@@ -464,217 +1079,364 @@ function renderInvites(invites) {
       } catch (e) {
         setNotice("Failed to cancel invitation: " + e.message, true);
       }
-    };
-    li.append(info, btn);
+    });
+    btn.dataset.key = "invite:" + inv.id;
+    const actions = make("div", "actions");
+    actions.append(btn);
+    li.append(info, actions);
     ul.append(li);
   }
-  box.replaceChildren(ul);
+  replaceKeepingFocus(box, ul);
+}
+
+function makeEditPanel(agent) {
+  const panel = make("div", "edit-panel");
+
+  const scopeLbl = make("label", "", "Permission");
+  const scopeSel = document.createElement("select");
+  scopeSel.dataset.key = "scope:" + agent.id;
+  for (const [val, label] of Object.entries(SCOPE_LABELS)) {
+    const opt = make("option", "", val === "send" ? "Agent asks only (one recipient)" : label);
+    opt.value = val;
+    scopeSel.append(opt);
+  }
+  scopeSel.value = agent.scope;
+  scopeLbl.append(scopeSel);
+
+  const targetLbl = make("label", "", "Target recipient");
+  const targetSel = document.createElement("select");
+  const receivers = (currentState?.agents || []).filter(
+    (a) => a.state === "active" && a.scope !== "send" && a.id !== agent.id
+  );
+  populateTargetSelect(targetSel, receivers);
+  if (agent.target_agent_id && receivers.some((a) => a.id === agent.target_agent_id)) {
+    targetSel.value = agent.target_agent_id;
+  }
+  targetLbl.append(targetSel);
+  targetLbl.hidden = scopeSel.value !== "send";
+  scopeSel.onchange = () => {
+    targetLbl.hidden = scopeSel.value !== "send";
+  };
+
+  const saveBtn = makeButton("", "Save", async () => {
+    const nextScope = scopeSel.value;
+    const nextTarget = nextScope === "send" ? targetSel.value : null;
+    if (nextScope === "send" && !nextTarget) {
+      setNotice("Select an active receiving target for Agent asks only.", true);
+      return;
+    }
+    const warnings = [];
+    if (nextScope === "exchange" && agent.scope !== "exchange") {
+      warnings.push("This widens permissions to Bi-directional (can both send and receive tasks).");
+    }
+    if (nextScope === "send" && agent.open_inbox > 0) {
+      warnings.push(`${agent.open_inbox} open inbox task(s) addressed to ${agent.name} will be failed.`);
+    }
+    if ((nextScope === "receive" || nextScope === "send") && agent.open_sent > 0) {
+      warnings.push(`Pending outbound tasks sent by ${agent.name} outside the new scope will be cancelled.`);
+    }
+    const confirmMsg =
+      `Change '${agent.name}' from ${SCOPE_LABELS[agent.scope]} to ${SCOPE_LABELS[nextScope]}?` +
+      (warnings.length ? "\n\n" + warnings.join("\n") : "");
+    if (!confirm(confirmMsg)) return;
+
+    saveBtn.disabled = true;
+    try {
+      await apiPost("/api/update-scope", {
+        id: agent.id,
+        scope: nextScope,
+        target_agent_id: nextTarget,
+      });
+      editingAgentId = null;
+      setNotice(`Updated permission for ${agent.name} to ${SCOPE_LABELS[nextScope]}.`);
+      await refresh();
+    } catch (e) {
+      setNotice("Could not update permission: " + e.message, true);
+      saveBtn.disabled = false;
+    }
+  });
+  const cancelBtn = makeButton("secondary", "Cancel", () => {
+    editingAgentId = null;
+    renderAgents(currentState.agents);
+  });
+
+  const actions = make("div", "actions");
+  actions.append(saveBtn, cancelBtn);
+  panel.append(scopeLbl, targetLbl, actions);
+  return panel;
+}
+
+function makeAgentActions(agent) {
+  const actions = make("div", "actions");
+  if (agent.state === "active" && editingAgentId !== agent.id) {
+    const editBtn = makeButton("secondary", "Edit permission", () => {
+      editingAgentId = agent.id;
+      renderAgents(currentState.agents);
+      for (const sel of el("agents").querySelectorAll("select")) {
+        if (sel.dataset.key === "scope:" + agent.id) sel.focus();
+      }
+    });
+    editBtn.dataset.key = "edit:" + agent.id;
+    actions.append(editBtn);
+
+    if (agent.enrollment === "mint") {
+      const rotBtn = makeButton("secondary", "Rotate token", async () => {
+        if (!confirm(`Rotate connector token for '${agent.name}'? Its current token will stop working immediately.`)) return;
+        try {
+          rotatedToken = await apiPost("/api/rotate-token", { id: agent.id });
+          el("rotated-summary").textContent = `New connector token ready for '${rotatedToken.name}'`;
+          el("rotated-box").hidden = false;
+          el("copy-rotated-token").textContent = "Copy new token";
+          setNotice(`Rotated token for ${rotatedToken.name}.`);
+          if (auditLoaded) refreshAudit();
+        } catch (e) {
+          setNotice("Could not rotate token: " + e.message, true);
+        }
+      });
+      rotBtn.dataset.key = "rotate:" + agent.id;
+      actions.append(rotBtn);
+    }
+  }
+  const btn = makeButton("danger", agent.state === "pending" ? "Cancel" : "Revoke", async () => {
+    const msg =
+      agent.state === "pending"
+        ? `Cancel pending agent '${agent.name}'?`
+        : `Revoke '${agent.name}'? Its token will stop working, its pending tasks will be cancelled, and tasks addressed to it will fail.`;
+    if (!confirm(msg)) return;
+    try {
+      await apiPost("/api/revoke", { id: agent.id });
+      if (editingAgentId === agent.id) editingAgentId = null;
+      setNotice(`Access revoked for ${agent.name}.`);
+      await refresh();
+    } catch (e) {
+      setNotice("Revocation failed: " + e.message, true);
+    }
+  });
+  btn.dataset.key = "revoke:" + agent.id;
+  actions.append(btn);
+  return actions;
 }
 
 function renderAgents(agents) {
   const box = el("agents");
   if (!agents.length) {
-    const p = document.createElement("p");
-    p.className = "empty";
-    p.textContent = "No agents registered yet.";
-    box.replaceChildren(p);
+    box.replaceChildren(make("p", "empty", "No agents registered yet. Create an invite link to connect the first one."));
     return;
   }
-  const ul = document.createElement("ul");
-  ul.className = "list";
+  const ul = make("ul", "list");
   for (const agent of agents) {
-    const li = document.createElement("li");
-    const info = document.createElement("div");
-    const title = document.createElement("strong");
-    title.textContent = agent.name;
+    const li = make("li", agent.state === "revoked" ? "revoked" : "");
+    const info = make("div", "row-info");
+    const title = make("div", "row-head");
+    title.append(make("strong", "row-title", agent.name), badge(capitalize(agent.state), agent.state));
     info.append(title);
 
     if (agent.description) {
-      const desc = document.createElement("p");
-      desc.className = "desc";
-      desc.textContent =
-        agent.enrollment !== "mint"
-          ? `Self-reported: ${agent.description}`
-          : agent.description;
-      info.append(desc);
+      const text = agent.enrollment !== "mint" ? `Self-reported: ${agent.description}` : agent.description;
+      info.append(make("p", "desc", text));
     }
 
-    const meta = document.createElement("div");
-    meta.className = "meta";
+    const meta = make("div", "meta");
+    meta.append(badge(formatScope(agent.scope, agent.target_name)), badge(agent.enrollment));
+    if (agent.target_orphaned) meta.append(badge("Orphaned target", "warn"));
+    const seen = make("span", "", agent.last_seen_at ? `last seen ${fmtAgo(agent.last_seen_at)}` : "never seen");
+    if (agent.last_seen_at) seen.title = fmtTime(agent.last_seen_at);
     meta.append(
-      badge(agent.state, agent.state),
-      badge(agent.enrollment),
-      badge(formatScope(agent.scope, agent.target_name))
+      seen,
+      make("span", "", `inbox ${agent.open_inbox || 0}`),
+      make("span", "", `sent ${agent.open_sent || 0}`),
+      make("span", "", `id ${agent.id.slice(0, 8)}`)
     );
-    if (agent.target_orphaned) {
-      meta.append(badge("orphaned target", "warn"));
-    }
-    const details = [
-      `id ${agent.id.slice(0, 8)}`,
-      `inbox ${agent.open_inbox || 0}`,
-      `sent ${agent.open_sent || 0}`,
-      agent.last_seen_at ? `last seen ${fmtTime(agent.last_seen_at)}` : "never seen",
-    ];
     if (agent.expires_at && agent.state !== "revoked") {
-      details.push(`expires ${fmtTime(agent.expires_at)}`);
+      meta.append(make("span", "", `expires ${fmtTime(agent.expires_at)}`));
     }
-    meta.append(document.createTextNode(details.join(" · ")));
     info.append(meta);
 
-    if (agent.state === "active" && editingAgentId === agent.id) {
-      const panel = document.createElement("div");
-      panel.className = "edit-panel";
+    if (agent.state === "active" && editingAgentId === agent.id) info.append(makeEditPanel(agent));
+    li.append(makeAvatar(agent.name), info);
+    if (agent.state !== "revoked") li.append(makeAgentActions(agent));
+    ul.append(li);
+  }
+  replaceKeepingFocus(box, ul);
+}
 
-      const scopeLbl = document.createElement("label");
-      scopeLbl.textContent = "Permission";
-      const scopeSel = document.createElement("select");
-      for (const [val, label] of Object.entries(SCOPE_LABELS)) {
-        const opt = document.createElement("option");
-        opt.value = val;
-        opt.textContent = val === "send" ? "Agent asks only (one recipient)" : label;
-        scopeSel.append(opt);
-      }
-      scopeSel.value = agent.scope;
-      scopeLbl.append(scopeSel);
+/* ---------- Audit Log ---------- */
 
-      const targetLbl = document.createElement("label");
-      targetLbl.textContent = "Target recipient";
-      const targetSel = document.createElement("select");
-      const receivers = (currentState?.agents || []).filter(
-        (a) => a.state === "active" && a.scope !== "send" && a.id !== agent.id
-      );
-      populateTargetSelect(targetSel, receivers);
-      if (agent.target_agent_id && receivers.some((a) => a.id === agent.target_agent_id)) {
-        targetSel.value = agent.target_agent_id;
-      }
-      targetLbl.append(targetSel);
-      targetLbl.hidden = scopeSel.value !== "send";
-      scopeSel.onchange = () => {
-        targetLbl.hidden = scopeSel.value !== "send";
-      };
-
-      const actBox = document.createElement("div");
-      actBox.className = "actions";
-      const saveBtn = document.createElement("button");
-      saveBtn.type = "button";
-      saveBtn.textContent = "Save";
-      saveBtn.onclick = async () => {
-        const nextScope = scopeSel.value;
-        const nextTarget = nextScope === "send" ? targetSel.value : null;
-        if (nextScope === "send" && !nextTarget) {
-          setNotice("Select an active receiving target for Agent asks only.", true);
-          return;
-        }
-        saveBtn.disabled = true;
-        try {
-          await apiPost("/api/update-scope", {
-            id: agent.id,
-            scope: nextScope,
-            target_agent_id: nextTarget,
-          });
-          editingAgentId = null;
-          setNotice(`Updated permission for ${agent.name} to ${SCOPE_LABELS[nextScope]}.`);
-          await refresh();
-        } catch (e) {
-          setNotice("Could not update permission: " + e.message, true);
-          saveBtn.disabled = false;
-        }
-      };
-
-      const cancelBtn = document.createElement("button");
-      cancelBtn.type = "button";
-      cancelBtn.className = "secondary";
-      cancelBtn.textContent = "Cancel";
-      cancelBtn.onclick = () => {
-        editingAgentId = null;
-        renderAgents(currentState.agents);
-      };
-
-      actBox.append(saveBtn, cancelBtn);
-      panel.append(scopeLbl, targetLbl, actBox);
-      info.append(panel);
+function renderAuditLog() {
+  const box = el("audit-list");
+  if (!auditEvents.length) {
+    box.replaceChildren(make("p", "empty", "No audit events recorded yet."));
+    el("audit-load-more").hidden = true;
+    return;
+  }
+  const ul = make("ul", "audit-list");
+  for (const ev of auditEvents) {
+    const li = make("li", "audit-row");
+    const head = make("div", "audit-head");
+    head.append(
+      make("span", "audit-event", ev.event),
+      badge(ev.actor_type),
+      ev.actor_label ? make("span", "", ev.actor_label) : make("span", "", ""),
+      make("span", "audit-time", fmtTime(ev.at))
+    );
+    const meta = make("div", "audit-meta");
+    if (ev.subject_type) {
+      const label = ev.subject_label || (ev.subject_id ? ev.subject_id.slice(0, 8) : "");
+      meta.append(make("span", "audit-kv", `${ev.subject_type}: ${label}`));
     }
-
-    if (agent.state !== "revoked") {
-      const btnGroup = document.createElement("div");
-      btnGroup.className = "actions";
-      if (agent.state === "active" && editingAgentId !== agent.id) {
-        const editBtn = document.createElement("button");
-        editBtn.type = "button";
-        editBtn.className = "secondary";
-        editBtn.textContent = "Edit permission";
-        editBtn.onclick = () => {
-          editingAgentId = agent.id;
-          renderAgents(currentState.agents);
-        };
-        btnGroup.append(editBtn);
-      }
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "danger";
-      btn.textContent = agent.state === "pending" ? "Cancel" : "Revoke";
-      btn.onclick = async () => {
-        const msg =
-          agent.state === "pending"
-            ? `Cancel pending agent '${agent.name}'?`
-            : `Revoke '${agent.name}'? Its token will stop working, its pending tasks will be cancelled, and tasks addressed to it will fail.`;
-        if (!confirm(msg)) return;
-        try {
-          await apiPost("/api/revoke", { id: agent.id });
-          if (editingAgentId === agent.id) editingAgentId = null;
-          setNotice(`Access revoked for ${agent.name}.`);
-          await refresh();
-        } catch (e) {
-          setNotice("Revocation failed: " + e.message, true);
+    if (ev.ip) meta.append(make("span", "audit-kv", `ip=${ev.ip}`));
+    if (ev.detail && typeof ev.detail === "object") {
+      for (const [k, v] of Object.entries(ev.detail)) {
+        if (v !== null && v !== undefined) {
+          meta.append(make("span", "audit-kv", `${k}=${String(v)}`));
         }
-      };
-      btnGroup.append(btn);
-      li.append(info, btnGroup);
-    } else {
-      li.append(info);
+      }
     }
+    li.append(head);
+    if (meta.childNodes.length) li.append(meta);
     ul.append(li);
   }
   box.replaceChildren(ul);
+  el("audit-load-more").hidden = auditNextBefore === null;
+}
+
+async function refreshAudit(append = false) {
+  try {
+    const qs = append && auditNextBefore ? `?before=${auditNextBefore}&limit=100` : "?limit=100";
+    const data = await apiGet("/api/audit" + qs);
+    auditEvents = append ? [...auditEvents, ...(data.events || [])] : (data.events || []);
+    auditNextBefore = data.next_before ?? null;
+    auditLoaded = true;
+    renderAuditLog();
+  } catch (e) {
+    setNotice("Could not load audit log: " + e.message, true);
+  }
+}
+
+/* ---------- Refresh loop (state and messages decoupled) ---------- */
+
+async function refreshState() {
+  const state = await apiGet("/api/state");
+  currentState = state;
+  el("owner").textContent = state.owner || "";
+  el("endpoint").textContent = `MCP Endpoint: ${state.mcp_url}`;
+
+  const counts = state.task_counts || { total_tasks: 0, open_tasks: 0 };
+  const msgPill = el("tab-messages-count");
+  msgPill.textContent = String(counts.open_tasks || counts.total_tasks);
+  msgPill.className = counts.open_tasks ? "tab-pill open" : "tab-pill";
+  msgPill.title = counts.open_tasks ? `${counts.open_tasks} open` : plural(counts.total_tasks, "message");
+  msgPill.hidden = counts.total_tasks === 0;
+
+  const activeAgents = state.agents.filter((a) => a.state === "active").length;
+  const agPill = el("tab-agents-count");
+  agPill.textContent = String(activeAgents);
+  agPill.title = plural(activeAgents, "active agent");
+  agPill.hidden = activeAgents === 0;
+
+  const hasExternal = state.agents.some(
+    (a) => (a.enrollment === "invite" || a.enrollment === "mint") && (a.state === "active" || a.state === "pending")
+  ) || state.invites.length > 0;
+  el("revoke-all-external").disabled = !hasExternal;
+
+  const receivers = state.agents.filter((a) => a.state === "active" && a.scope !== "send");
+  populateTargetSelect(el("invite-target"), receivers);
+  populateTargetSelect(el("mint-target"), receivers);
+  if (issuedInvite && !state.invites.some((i) => i.id === issuedInvite.id)) hideInvite();
+
+  for (const agent of [...state.agents].reverse()) avatarClass(agent.name);
+  renderInvites(state.invites);
+  renderAgents(state.agents);
+  el("invite-btn").disabled = false;
+  el("mint-btn").disabled = false;
+}
+
+async function refreshMessages() {
+  const { tasks } = await apiGet("/api/messages?limit=80");
+  currentTasks = tasks || [];
+  renderMessagesView(currentTasks);
 }
 
 async function refresh() {
+  let stateOk = false;
   try {
-    const state = await apiGet("/api/state");
-    currentState = state;
-    el("owner").textContent = state.owner || "";
-    el("endpoint").textContent = `MCP Endpoint: ${state.mcp_url}`;
-
-    const tasks = state.tasks || [];
-    const openCount = tasks.filter((t) => t.status === "pending" || t.status === "claimed").length;
-    const msgPill = el("tab-messages-count");
-    msgPill.textContent = String(openCount || tasks.length);
-    msgPill.hidden = tasks.length === 0;
-
-    const activeAgents = state.agents.filter((a) => a.state === "active").length;
-    const agPill = el("tab-agents-count");
-    agPill.textContent = String(activeAgents);
-    agPill.hidden = activeAgents === 0;
-
-    const receivers = state.agents.filter((a) => a.state === "active" && a.scope !== "send");
-    populateTargetSelect(el("invite-target"), receivers);
-    populateTargetSelect(el("mint-target"), receivers);
-    if (issuedInvite && !state.invites.some((i) => i.id === issuedInvite.id)) hideInvite();
-
-    renderMessagesView(tasks);
-    renderInvites(state.invites);
-    renderAgents(state.agents);
-    el("invite-btn").disabled = false;
-    el("mint-btn").disabled = false;
-    el("live-status").textContent = `Updated ${new Date().toLocaleTimeString()}`;
+    await refreshState();
+    stateOk = true;
   } catch (e) {
     el("endpoint").textContent = "Failed to load bridge state. Check Cloudflare Access session.";
+    el("live-status").textContent = "Not updating";
+    el("live-status").className = "live-status stale";
     setNotice("Refresh failed: " + e.message, true);
+    noticeFromRefresh = true;
+    return;
   }
+
+  try {
+    await refreshMessages();
+  } catch (e) {
+    setNotice("Messages failed to load (Agents tab still usable): " + e.message, true);
+  }
+
+  if (activeTab === "audit") {
+    await refreshAudit(false);
+  }
+
+  if (stateOk) {
+    el("live-status").textContent = `Updated ${new Date().toLocaleTimeString()}`;
+    el("live-status").className = "live-status live";
+    if (noticeFromRefresh) setNotice("");
+  }
+}
+
+function rerenderMessages() {
+  renderMessagesView(currentTasks);
 }
 
 el("tab-messages").onclick = () => switchTab("messages");
 el("tab-agents").onclick = () => switchTab("agents");
+el("tab-audit").onclick = () => switchTab("audit");
+el("audit-refresh").onclick = () => refreshAudit(false);
+el("audit-load-more").onclick = () => refreshAudit(true);
+el("hide-rotated").onclick = () => {
+  rotatedToken = null;
+  el("rotated-box").hidden = true;
+};
+el("copy-rotated-token").onclick = async () => {
+  if (!rotatedToken) return;
+  try {
+    await navigator.clipboard.writeText(rotatedToken.token);
+    el("copy-rotated-token").textContent = "Copied";
+  } catch {
+    setNotice("Clipboard blocked by browser.", true);
+  }
+};
+el("revoke-all-external").onclick = async () => {
+  if (!confirm("EMERGENCY: Revoke ALL external (invited and minted) agents and cancel ALL unclaimed invites? Local registered sessions will remain active.")) return;
+  try {
+    const res = await apiPost("/api/revoke-all-external", {});
+    setNotice(`Revoked ${res.revoked_agents} external agent(s) and cancelled ${res.cancelled_invites} invite(s).`);
+    await refresh();
+  } catch (e) {
+    setNotice("Emergency revocation failed: " + e.message, true);
+  }
+};
+el("back-to-channels").onclick = () => el("view-messages").classList.remove("chat-open");
+el("jump-latest").onclick = scrollToLatest;
+el("chat-feed").addEventListener("scroll", noteFeedScroll, { passive: true });
+
+// Runs when the window, tab or mobile pane changes the stream's size, including hidden -> visible.
+new ResizeObserver(() => {
+  const feed = el("chat-feed");
+  if (!feed.clientHeight) {
+    feedWasVisible = false;
+    return;
+  }
+  const top = lastFeedTop;
+  syncCollapsedPosts();
+  if (stickToLatest) scrollToLatest();
+  else if (!feedWasVisible) feed.scrollTop = top;
+  feedWasVisible = true;
+}).observe(el("chat-feed"));
 
 el("invite-scope").onchange = () => {
   const isSend = el("invite-scope").value === "send";
@@ -689,11 +1451,10 @@ el("mint-scope").onchange = () => {
 };
 
 el("filter-status").onchange = () => {
-  if (currentState) renderMessagesView(currentState.tasks || []);
+  stickToLatest = true;
+  rerenderMessages();
 };
-el("toggle-raw").onchange = () => {
-  if (currentState) renderMessagesView(currentState.tasks || []);
-};
+el("toggle-raw").onchange = rerenderMessages;
 
 el("invite-form").onsubmit = async (event) => {
   event.preventDefault();
