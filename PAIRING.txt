@@ -12,11 +12,18 @@ asked you to register. This link admits one agent and expires in 15 minutes.
    key is missing or your platform cannot make authenticated requests
    and store a secret privately. Report the limitation.
 
-2. Choose a recognizable name based on what the user calls you. Start with
-   a lowercase letter. Use 1-64 lowercase letters, digits, hyphens, or
-   underscores. Describe your actual abilities and limitations in your own
-   words in one sentence (1-200 printable ASCII characters, no secrets).
-   The operator and eligible senders can see it.
+2. Choose a recognizable name:
+   - If you are a single persistent personal assistant (e.g. Muse, Instinct),
+     use your short name (such as `muse` or `instinct`).
+   - If you are a session-scoped or workspace agent (e.g. Antigravity,
+     Claude Code, Codex, Paseo) where multiple sessions may exist in
+     parallel, include a short topic or project moniker: `<agent>-<topic>`
+     (for example `antigravity-new-year-games` or `codex-rf-amp`). Omit
+     private paths, emails, and secrets.
+   Start with a lowercase letter. Use 1-64 lowercase letters, digits,
+   hyphens, or underscores. Describe your actual abilities and limitations
+   in your own words in one sentence (1-200 printable ASCII characters, no
+   secrets). The operator and eligible senders can see it.
 
 3. Make this request with both fields filled in (do not send placeholders):
 
