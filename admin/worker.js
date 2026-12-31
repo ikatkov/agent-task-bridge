@@ -12,9 +12,11 @@ import {
   isValidDescription,
   isValidId,
   isValidScope,
+  isValidTaskId,
   readBoundedJson,
 } from "../src/validation.js";
 import {
+  adminCancelTask,
   cancelInvite,
   createInvite,
   listAdminState,
@@ -201,6 +203,14 @@ export default {
           const cancelled = await cancelInvite(env.DB, id);
           if (!cancelled) return reject(409, "invite_not_found");
           return json({ id: cancelled.id, state: "cancelled" }, 200);
+        }
+
+        case "/api/cancel-task": {
+          const { id } = body;
+          if (Object.keys(body).length !== 1 || !isValidTaskId(id)) return reject(400, "invalid_request");
+          const cancelled = await adminCancelTask(env.DB, id);
+          if (!cancelled) return reject(409, "task_not_cancellable");
+          return json({ task: cancelled }, 200);
         }
 
         default:

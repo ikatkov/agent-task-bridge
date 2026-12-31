@@ -445,6 +445,13 @@ def test_core_lifecycle_and_security():
             s2_row = next(a for a in admin_state["agents"] if a["id"] == send2_id)
             assert s2_row["target_orphaned"] == 1
             assert all(i["id"] != dangling_inv["id"] for i in admin_state["invites"])
+            # Admin state includes recent tasks/messages between agents.
+            assert any(t["id"] == tid and t["result"] == {"reply": "Found 3 classes"} for t in admin_state["tasks"])
+
+            # Admin can cancel a pending task directly via POST /api/cancel-task.
+            adm_t = h.mcp_call(local_token, "post_task", to=instinct_name, kind="admin_cancel")[0]["task"]["id"]
+            st, _, adm_canc = h.admin_post("/api/cancel-task", {"id": adm_t})
+            assert st == 200 and adm_canc["task"]["status"] == "cancelled", (st, adm_canc)
 
             # 10. Never-activated pending agent cancelled via Admin UI frees the name!
             pend_inv = h.invite("receive")

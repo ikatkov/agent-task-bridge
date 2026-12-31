@@ -15,6 +15,22 @@ function fmtTime(unixSec) {
   return new Date(unixSec * 1000).toLocaleString();
 }
 
+function fmtIso(isoStr) {
+  if (!isoStr) return "";
+  const d = new Date(isoStr);
+  return Number.isNaN(d.getTime()) ? isoStr : d.toLocaleString();
+}
+
+function fmtJson(value) {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "string") return value;
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
 async function apiGet(path) {
   const res = await fetch(path, { method: "GET", redirect: "error", credentials: "same-origin" });
   if (!res.ok) throw new Error("HTTP " + res.status);
@@ -37,7 +53,8 @@ async function apiPost(path, body) {
 function hideInvite() {
   issuedInvite = null;
   el("issued-invite").hidden = true;
-  el("copy-invite").textContent = "Copy private link";
+  el("copy-invite").textContent = "Copy link only";
+  el("copy-invite-prompt").textContent = "Copy chat prompt";
 }
 
 function hideMint() {
@@ -66,11 +83,126 @@ function populateTargetSelect(selectEl, receivers) {
   if (receivers.some((a) => a.id === previous)) selectEl.value = previous;
 }
 
+function populateAgentFilter(selectEl, agents, tasks) {
+  const previous = selectEl.value;
+  const names = new Set();
+  for (const a of agents) names.add(a.name);
+  for (const t of tasks) {
+    if (t.sender) names.add(t.sender);
+    if (t.recipient) names.add(t.recipient);
+  }
+  selectEl.replaceChildren();
+  const all = document.createElement("option");
+  all.value = "";
+  all.textContent = "All agents";
+  selectEl.append(all);
+  for (const name of [...names].sort()) {
+    const opt = document.createElement("option");
+    opt.value = name;
+    opt.textContent = name;
+    selectEl.append(opt);
+  }
+  if (names.has(previous)) selectEl.value = previous;
+}
+
 function badge(text, cls = "") {
   const span = document.createElement("span");
   span.className = cls ? `badge ${cls}` : "badge";
   span.textContent = text;
   return span;
+}
+
+function taskBox(label, content) {
+  const wrap = document.createElement("div");
+  wrap.className = "task-box";
+  const lbl = document.createElement("div");
+  lbl.className = "task-box-label";
+  lbl.textContent = label;
+  const pre = document.createElement("pre");
+  pre.textContent = content;
+  wrap.append(lbl, pre);
+  return wrap;
+}
+
+function renderTasks(tasks) {
+  const box = el("tasks");
+  const agentFilter = el("filter-agent").value;
+  const statusFilter = el("filter-status").value;
+  const filtered = tasks.filter((t) => {
+    if (agentFilter && t.sender !== agentFilter && t.recipient !== agentFilter) return false;
+    if (statusFilter && t.status !== statusFilter) return false;
+    return true;
+  });
+
+  if (!filtered.length) {
+    const p = document.createElement("p");
+    p.className = "empty";
+    p.textContent = tasks.length ? "No messages match the current filters." : "No messages between agents yet.";
+    box.replaceChildren(p);
+    return;
+  }
+
+  const ul = document.createElement("ul");
+  ul.className = "list";
+  const nowMs = Date.now();
+  for (const t of filtered) {
+    const li = document.createElement("li");
+    li.className = "task-item";
+
+    const head = document.createElement("div");
+    head.className = "task-head";
+
+    const left = document.createElement("div");
+    const route = document.createElement("div");
+    route.className = "task-route";
+    route.textContent = `${t.sender} → ${t.recipient}`;
+
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    meta.append(badge(t.status, t.status), badge(t.kind));
+    if (t.thread_id) meta.append(badge(`thread: ${t.thread_id}`));
+    const parts = [
+      `id ${t.id.slice(0, 8)}`,
+      `attempts ${t.attempts}/${t.max_attempts}`,
+      fmtIso(t.created_at),
+    ];
+    if (t.updated_at && t.updated_at !== t.created_at) {
+      parts.push(`updated ${fmtIso(t.updated_at)}`);
+    }
+    meta.append(document.createTextNode(parts.join(" · ")));
+    left.append(route, meta);
+    head.append(left);
+
+    const leaseExpired = t.status === "claimed" && t.lease_until && Date.parse(t.lease_until) <= nowMs;
+    if (t.status === "pending" || leaseExpired) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "secondary";
+      btn.textContent = "Cancel task";
+      btn.onclick = async () => {
+        if (!confirm(`Cancel task ${t.id.slice(0, 8)} (${t.sender} → ${t.recipient})?`)) return;
+        try {
+          await apiPost("/api/cancel-task", { id: t.id });
+          setNotice("Task cancelled.");
+          await refresh();
+        } catch (e) {
+          setNotice("Could not cancel task: " + e.message, true);
+        }
+      };
+      head.append(btn);
+    }
+
+    const blocks = document.createElement("div");
+    blocks.className = "task-blocks";
+    blocks.append(taskBox("Payload", fmtJson(t.payload)));
+    if (t.result !== null && t.result !== undefined) {
+      blocks.append(taskBox("Result", fmtJson(t.result)));
+    }
+
+    li.append(head, blocks);
+    ul.append(li);
+  }
+  box.replaceChildren(ul);
 }
 
 function renderInvites(invites) {
@@ -206,11 +338,14 @@ async function refresh() {
     const receivers = state.agents.filter((a) => a.state === "active" && a.scope !== "send");
     populateTargetSelect(el("invite-target"), receivers);
     populateTargetSelect(el("mint-target"), receivers);
+    populateAgentFilter(el("filter-agent"), state.agents, state.tasks || []);
     if (issuedInvite && !state.invites.some((i) => i.id === issuedInvite.id)) hideInvite();
+    renderTasks(state.tasks || []);
     renderInvites(state.invites);
     renderAgents(state.agents);
     el("invite-btn").disabled = false;
     el("mint-btn").disabled = false;
+    el("live-status").textContent = `Updated ${new Date().toLocaleTimeString()}`;
   } catch (e) {
     el("endpoint").textContent = "Failed to load bridge state. Check Cloudflare Access session.";
     setNotice("Refresh failed: " + e.message, true);
@@ -227,6 +362,13 @@ el("mint-scope").onchange = () => {
   const isSend = el("mint-scope").value === "send";
   el("mint-target-wrap").hidden = !isSend;
   el("mint-target").required = isSend;
+};
+
+el("filter-agent").onchange = () => {
+  if (currentState) renderTasks(currentState.tasks || []);
+};
+el("filter-status").onchange = () => {
+  if (currentState) renderTasks(currentState.tasks || []);
 };
 
 el("invite-form").onsubmit = async (event) => {
@@ -288,6 +430,18 @@ el("mint-form").onsubmit = async (event) => {
   }
 };
 
+el("copy-invite-prompt").onclick = async () => {
+  if (!issuedInvite) return;
+  try {
+    await navigator.clipboard.writeText(
+      `Connect to my Agent Task Bridge and register yourself: ${issuedInvite.link}`
+    );
+    el("copy-invite-prompt").textContent = "Copied prompt";
+  } catch {
+    setNotice("Clipboard blocked by browser.", true);
+  }
+};
+
 el("copy-invite").onclick = async () => {
   if (!issuedInvite) return;
   try {
@@ -323,3 +477,6 @@ el("hide-mint").onclick = hideMint;
 el("refresh").onclick = refresh;
 
 refresh();
+setInterval(() => {
+  if (document.visibilityState === "visible") refresh();
+}, 10000);

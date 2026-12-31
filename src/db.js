@@ -486,7 +486,7 @@ export async function listAdminState(db) {
   const now = nowSec();
   const nowF = nowFloat();
 
-  const [agentsRes, invitesRes] = await db.batch([
+  const [agentsRes, invitesRes, tasksRes] = await db.batch([
     db
       .prepare(
         `SELECT a.id, a.name, a.description, a.scope, a.target_agent_id,
@@ -520,12 +520,31 @@ export async function listAdminState(db) {
          LIMIT 50`
       )
       .bind(now),
+    db
+      .prepare("SELECT * FROM tasks ORDER BY created_at DESC LIMIT 50")
+      .bind(),
   ]);
 
   return {
     agents: agentsRes.results || [],
     invites: invitesRes.results || [],
+    tasks: (tasksRes.results || []).map(formatTask),
   };
+}
+
+export async function adminCancelTask(db, taskId) {
+  const nowF = nowFloat();
+  const updated = await db
+    .prepare(
+      `UPDATE tasks
+       SET status = 'cancelled', lease_until = NULL, updated_at = ?1
+       WHERE id = ?2
+         AND (status = 'pending' OR (status = 'claimed' AND lease_until <= ?1))
+       RETURNING *`
+    )
+    .bind(nowF, taskId)
+    .first();
+  return formatTask(updated);
 }
 
 export async function findReachableAgents(db, caller, queryTerm = "") {
