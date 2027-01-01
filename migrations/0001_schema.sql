@@ -85,8 +85,10 @@ CREATE TABLE tasks (
     CHECK(trust_approved_by IS NULL OR trust_approved_by IN ('human', 'wait_then_act', 'accept_most', 'autonomous')),
   nudge_status TEXT,
   nudge_at INTEGER,
+  nudge_email_id TEXT,
   reply_nudge_status TEXT,
-  reply_nudge_at INTEGER
+  reply_nudge_at INTEGER,
+  reply_nudge_email_id TEXT
 );
 
 CREATE UNIQUE INDEX tasks_sender_key ON tasks(sender_id, key) WHERE key IS NOT NULL;
@@ -96,6 +98,8 @@ CREATE INDEX tasks_sender_rate ON tasks(sender_id, created_at);
 CREATE INDEX tasks_thread ON tasks(thread_id) WHERE thread_id IS NOT NULL;
 CREATE INDEX tasks_status_updated ON tasks(status, updated_at);
 CREATE INDEX tasks_created_desc ON tasks(created_at DESC);
+CREATE INDEX tasks_nudge_email_id ON tasks(nudge_email_id) WHERE nudge_email_id IS NOT NULL;
+CREATE INDEX tasks_reply_nudge_email_id ON tasks(reply_nudge_email_id) WHERE reply_nudge_email_id IS NOT NULL;
 
 CREATE TABLE audit_log (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -1171,46 +1171,75 @@ function formatPatternLabel(patternKey, patternFields = null) {
   return raw || "—";
 }
 
-function makeNudgeBadgeFor(status, at, { prefix = "Wakeup", who = "Recipient" } = {}) {
+function makeNudgeBadgeFor(status, at, emailId = null, { prefix = "Wakeup", who = "Recipient" } = {}) {
   const s = status;
   if (!s) return null;
-  if (s === "sent") {
-    const when = at ? ` · ${fmtShortTime(new Date(at * 1000).toISOString())}` : "";
-    const b = badge(`${prefix} emailed${when}`, "done");
-    b.title = at ? `${prefix} email sent at ${fmtTime(at)}` : `${prefix} email sent`;
-    return b;
-  }
-  if (s.startsWith("failed:")) {
+  const when = at ? ` · ${fmtShortTime(new Date(at * 1000).toISOString())}` : "";
+  let text = "";
+  let cls = "";
+  let title = "";
+  if (s === "delivered") {
+    text = `${prefix} delivered${when}`;
+    cls = "done";
+    title = at ? `${prefix} email delivered at ${fmtTime(at)}` : `${prefix} email delivered`;
+  } else if (s === "sent") {
+    text = `${prefix} sent${when}`;
+    cls = "";
+    title = at ? `${prefix} email accepted by Resend at ${fmtTime(at)} (awaiting delivery confirmation)` : `${prefix} email accepted by Resend`;
+  } else if (s === "delayed") {
+    text = `${prefix} delayed${when}`;
+    cls = "pending";
+    title = at ? `${prefix} email delivery delayed at ${fmtTime(at)}` : `${prefix} email delivery delayed`;
+  } else if (s.startsWith("bounced")) {
+    const reason = s.includes(":") ? s.slice(s.indexOf(":") + 1) : "bounced";
+    text = `${prefix} bounced (${reason})`;
+    cls = "warn";
+    title = at ? `${prefix} email bounced (${reason}) at ${fmtTime(at)}` : `${prefix} email bounced (${reason})`;
+  } else if (s === "complained") {
+    text = `${prefix} complained`;
+    cls = "warn";
+    title = at ? `${prefix} email marked as spam at ${fmtTime(at)}` : `${prefix} email marked as spam`;
+  } else if (s.startsWith("failed:")) {
     const errCode = s.slice(7) || "error";
-    const b = badge(`${prefix} email failed (${errCode})`, "warn");
-    b.title = `Email delivery error: ${errCode}`;
-    return b;
+    text = `${prefix} email failed (${errCode})`;
+    cls = "warn";
+    title = `Email delivery error: ${errCode}`;
+  } else if (s === "cooldown") {
+    text = `${prefix} skipped (cooldown)`;
+    cls = "cancelled";
+    title = "Another wakeup ping was already sent to this agent within the last 60 seconds";
+  } else if (s === "no_email") {
+    text = "No wakeup email";
+    cls = "cancelled";
+    title = `${who} has no wakeup email configured`;
+  } else if (s === "scheduled") {
+    text = `${prefix} skipped (scheduled)`;
+    cls = "cancelled";
+    title = "Future not_before task — wakeup email is not sent early";
+  } else {
+    return null;
   }
-  if (s === "cooldown") {
-    const b = badge(`${prefix} skipped (cooldown)`, "cancelled");
-    b.title = "Another wakeup ping was already sent to this agent within the last 60 seconds";
-    return b;
+
+  const validEmailId = typeof emailId === "string" && /^[0-9a-f-]{8,64}$/i.test(emailId) ? emailId : null;
+  if (validEmailId) {
+    const link = makeLink("https://resend.com/emails/" + validEmailId);
+    link.className = cls ? `badge ${cls}` : "badge";
+    link.textContent = text + " ↗";
+    link.title = `${title} · Open in Resend`;
+    return link;
   }
-  if (s === "no_email") {
-    const b = badge("No wakeup email", "cancelled");
-    b.title = `${who} has no wakeup email configured`;
-    return b;
-  }
-  if (s === "scheduled") {
-    const b = badge(`${prefix} skipped (scheduled)`, "cancelled");
-    b.title = "Future not_before task — wakeup email is not sent early";
-    return b;
-  }
-  return null;
+  const b = badge(text, cls);
+  b.title = title;
+  return b;
 }
 
 function makeNudgeBadge(t) {
-  return makeNudgeBadgeFor(t.nudge_status, t.nudge_at, { prefix: "Wakeup", who: "Recipient" });
+  return makeNudgeBadgeFor(t.nudge_status, t.nudge_at, t.nudge_email_id, { prefix: "Wakeup", who: "Recipient" });
 }
 
 function makeReplyNudgeFooter(t) {
   if (t.is_held || (t.status !== "done" && t.status !== "failed")) return null;
-  const replyBadge = makeNudgeBadgeFor(t.reply_nudge_status, t.reply_nudge_at, {
+  const replyBadge = makeNudgeBadgeFor(t.reply_nudge_status, t.reply_nudge_at, t.reply_nudge_email_id, {
     prefix: "Reply wakeup",
     who: "Sender",
   });
@@ -1943,8 +1972,10 @@ function renderMessagesView(tasks) {
       t.trust_approved_by || null,
       t.nudge_status || null,
       t.nudge_at || null,
+      t.nudge_email_id || null,
       t.reply_nudge_status || null,
       t.reply_nudge_at || null,
+      t.reply_nudge_email_id || null,
       Boolean(t.trust?.can_say_should_have_asked),
       t.trust?.should_have_asked?.toRung || null,
     ]),
@@ -3343,6 +3374,10 @@ const AUDIT_NAMES = {
   "invite.claimed": "Invite claimed",
   "invite.cancelled": "Invite cancelled",
   "nudge.sent": "Notification sent",
+  "nudge.delivered": "Notification delivered",
+  "nudge.delayed": "Notification delayed",
+  "nudge.bounced": "Notification bounced",
+  "nudge.complained": "Notification complained",
   "nudge.failed": "Notification failed",
   "task.approved": "Task approved",
   "task.auto_released": "Task auto-released",
@@ -3537,6 +3572,7 @@ function renderAuditLog() {
     const glyph = {
       "agent.scope_changed": "scope", "agent.token_rotated": "token", "agent.revoked": "revoked",
       "agent.emergency_revoked": "revoked", "task.rejected": "reject", "nudge.sent": "invite",
+      "nudge.delivered": "task", "nudge.bounced": "reject", "nudge.complained": "reject",
     }[ev.event] || item.category;
     const button = make("button", "audit-action " + glyph);
     button.type = "button";

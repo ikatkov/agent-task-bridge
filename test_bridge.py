@@ -1,4 +1,7 @@
 """End-to-end black-box tests for AgentBus v3 (API Worker + Admin Worker + local D1)."""
+import base64
+import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -153,12 +156,42 @@ class BridgeHarness:
         return claimed["id"], token, active
 
 
+TEST_WEBHOOK_KEY = b"agentbus-test-webhook-secret-32b"
+TEST_WEBHOOK_SECRET = "whsec_" + base64.b64encode(TEST_WEBHOOK_KEY).decode()
+
+
+def sign_svix(raw_body, svix_id="msg_test1", ts=None, secret_bytes=TEST_WEBHOOK_KEY):
+    ts_str = str(int(time.time()) if ts is None else ts)
+    signed = f"{svix_id}.{ts_str}.{raw_body}".encode("utf-8")
+    sig = base64.b64encode(hmac.new(secret_bytes, signed, hashlib.sha256).digest()).decode()
+    return {
+        "Content-Type": "application/json",
+        "svix-id": svix_id,
+        "svix-timestamp": ts_str,
+        "svix-signature": f"v1,{sig}",
+    }
+
+
+def raw_http_post(url, raw_body, headers):
+    req = urllib.request.Request(url, data=raw_body.encode("utf-8"), method="POST", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            raw = r.read()
+            return r.status, json.loads(raw) if raw else None
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw) if raw else None
+        except ValueError:
+            return e.code, raw.decode("utf-8", "replace")
+
+
 @contextmanager
 def start_stack(root, *, lease_seconds="1", access_email=OWNER_EMAIL, ui_owner=OWNER_EMAIL):
     stage_project(root)
     persist = root / ".state"
     (root / ".dev.vars").write_text(
-        f"UI_OWNER={ui_owner}\nLEASE_SECONDS={lease_seconds}\nMAX_ATTEMPTS=2\n"
+        f"UI_OWNER={ui_owner}\nLEASE_SECONDS={lease_seconds}\nMAX_ATTEMPTS=2\nRESEND_WEBHOOK_SECRET={TEST_WEBHOOK_SECRET}\n"
     )
     base_env = {k: v for k, v in os.environ.items() if k not in ("BRIDGE_D1_ID", "BRIDGE_LOCAL_ACCESS_EMAIL")}
     base_env["BRIDGE_D1_ID"] = "00000000-0000-4000-8000-000000000001"
@@ -609,6 +642,62 @@ def test_core_lifecycle_and_uuid_identity():
             st, _, rest_unreg_res = h.api_post("/unregister", {"name": "dot"}, token=dot2_tok)
             assert st == 200 and rest_unreg_res["revoked"] is True and rest_unreg_res["id"] == dot2_id, (st, rest_unreg_res)
 
+            # Signed Resend (Svix) delivery webhook verification & monotonic status updates.
+            assert http_req(h.api_base + "/webhooks/resend", "GET")[0] == 405
+            st, body = raw_http_post(h.api_base + "/webhooks/resend", "{}", {"Content-Type": "application/json"})
+            assert st == 400 and body["code"] == "missing_signature_headers", (st, body)
+            bad_raw = json.dumps({"type": "email.delivered", "data": {"email_id": "11111111-1111-4111-8111-111111111111"}})
+            bad_hdrs = sign_svix(bad_raw, secret_bytes=b"wrong-secret-key-bytes-123456789")
+            st, body = raw_http_post(h.api_base + "/webhooks/resend", bad_raw, bad_hdrs)
+            assert st == 401 and body["code"] == "invalid_signature", (st, body)
+            stale_hdrs = sign_svix(bad_raw, ts=int(time.time()) - 600)
+            st, body = raw_http_post(h.api_base + "/webhooks/resend", bad_raw, stale_hdrs)
+            assert st == 400 and body["code"] == "timestamp_out_of_range", (st, body)
+            ok_unmatched = sign_svix(bad_raw, svix_id="msg_unmatched")
+            st, body = raw_http_post(h.api_base + "/webhooks/resend", bad_raw, ok_unmatched)
+            assert st == 200 and body == {"ok": True, "matched": False}, (st, body)
+
+            # Seed email IDs on the completed task in local D1 and verify delivered + bounce transitions.
+            ask_eid = "22222222-2222-4222-8222-222222222222"
+            rep_eid = "33333333-3333-4333-8333-333333333333"
+            d1_env = {k: v for k, v in os.environ.items() if k not in ("BRIDGE_D1_ID", "BRIDGE_LOCAL_ACCESS_EMAIL")}
+            d1_env["BRIDGE_D1_ID"] = "00000000-0000-4000-8000-000000000001"
+            d1_env["WRANGLER_SEND_METRICS"] = "false"
+            subprocess.run(
+                [
+                    CF_BIN,
+                    "d1",
+                    "raw",
+                    d1_env["BRIDGE_D1_ID"],
+                    "--local",
+                    f"--sql=UPDATE tasks SET nudge_status='sent', nudge_email_id='{ask_eid}', reply_nudge_status='sent', reply_nudge_email_id='{rep_eid}' WHERE id='{done_task['id']}';",
+                ],
+                cwd=Path(td),
+                env=d1_env,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+            )
+
+            deliv_raw = json.dumps({"type": "email.delivered", "created_at": "2027-01-01T23:55:00.000Z", "data": {"email_id": ask_eid}})
+            st, body = raw_http_post(h.api_base + "/webhooks/resend", deliv_raw, sign_svix(deliv_raw, svix_id="msg_deliv"))
+            assert st == 200 and body["matched"] and body["updated"] and body["status"] == "delivered" and body["direction"] == "task", (st, body)
+
+            # Out-of-order lower-rank events do not downgrade delivered status.
+            delay_raw = json.dumps({"type": "email.delivery_delayed", "created_at": "2027-01-01T23:56:00.000Z", "data": {"email_id": ask_eid}})
+            st, body = raw_http_post(h.api_base + "/webhooks/resend", delay_raw, sign_svix(delay_raw, svix_id="msg_delay"))
+            assert st == 200 and body["matched"] and not body["updated"] and body["status"] == "delivered", (st, body)
+
+            bounce_raw = json.dumps({"type": "email.bounced", "created_at": "2027-01-01T23:57:00.000Z", "data": {"email_id": rep_eid, "bounce": {"type": "Permanent", "subType": "Suppressed"}}})
+            st, body = raw_http_post(h.api_base + "/webhooks/resend", bounce_raw, sign_svix(bounce_raw, svix_id="msg_bounce"))
+            assert st == 200 and body["matched"] and body["updated"] and body["status"] == "bounced:Suppressed" and body["direction"] == "reply", (st, body)
+
+            st, _, msg_after = h.admin_get("/api/messages?limit=50")
+            assert st == 200
+            upd_task = next(t for t in msg_after["tasks"] if t["id"] == done_task["id"])
+            assert upd_task["nudge_status"] == "delivered" and upd_task["nudge_email_id"] == ask_eid, upd_task
+            assert upd_task["reply_nudge_status"] == "bounced:Suppressed" and upd_task["reply_nudge_email_id"] == rep_eid, upd_task
+
             # Audit log records all lifecycle & admin mutations and contains zero secrets.
             st, _, aud = h.admin_get("/api/audit?limit=100")
             assert st == 200 and len(aud["events"]) >= 10, aud
@@ -616,7 +705,7 @@ def test_core_lifecycle_and_uuid_identity():
             for secret_val in (muse_token, codex_token, instinct_token, dot_tok, dot2_tok):
                 assert secret_val not in aud_json
             event_names = {e["event"] for e in aud["events"]}
-            for expected in ("agent.minted", "invite.created", "invite.claimed", "agent.activated", "agent.revoked", "agent.unregistered", "agent.scope_changed", "agent.token_rotated", "task.cancelled"):
+            for expected in ("agent.minted", "invite.created", "invite.claimed", "agent.activated", "agent.revoked", "agent.unregistered", "agent.scope_changed", "agent.token_rotated", "task.cancelled", "nudge.delivered", "nudge.bounced"):
                 assert expected in event_names, (expected, event_names)
 
             # Emergency revoke all agents revokes everyone & cancels invites.

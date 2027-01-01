@@ -25,7 +25,7 @@ import {
   parseNotBefore,
   readBoundedJson,
 } from "./validation.js";
-import { maybeSendReplyNudge } from "./notify.js";
+import { handleResendWebhook, maybeSendReplyNudge } from "./notify.js";
 import {
   activatePendingAgent,
   agentLabel,
@@ -663,6 +663,23 @@ async function handleFetch(request, env, ctx) {
     return new Response(renderGuide(env), {
       headers: { ...PRIVACY_HEADERS, "Content-Type": "text/plain; charset=utf-8" },
     });
+  }
+
+  if (path === "/webhooks/resend" && !search) {
+    if (request.method !== "POST") {
+      return new Response(null, { status: 405, headers: PRIVACY_HEADERS });
+    }
+    if (!env.IP_LIMITER) {
+      return json({ code: "rate_limiter_unavailable" }, 503);
+    }
+    const ipNorm = normalizeIpKey(request.headers.get("CF-Connecting-IP") || "local");
+    const preCheck = await checkLimit(env.IP_LIMITER, "ip:" + ipNorm);
+    if (!preCheck.ok) {
+      logDenied(path, "rate_limited", ipNorm);
+      return json({ code: "rate_limited", retry_after: 60 }, 429, { "Retry-After": "60" });
+    }
+    const res = await handleResendWebhook(request, env, ipNorm);
+    return json(res.body, res.status);
   }
 
   const isPairClaim = path === "/pair/claim" && !search;
