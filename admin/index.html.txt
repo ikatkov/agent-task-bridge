@@ -199,6 +199,9 @@
                 </select>
               </label>
             </div>
+            <label>Wakeup email (optional)
+              <input id="mint-email" type="email" placeholder="e.g. muse@agent.example" maxlength="254" autocomplete="off" autocapitalize="none" spellcheck="false">
+            </label>
             <label>Token expiry (optional, days 1–365)
               <input id="mint-ttl" type="number" min="1" max="365" placeholder="No expiry">
             </label>

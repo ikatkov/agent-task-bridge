@@ -19,6 +19,7 @@ export const LIMITS = {
   CANCELLED_TASK_RETENTION_SECONDS: 24 * 3600,
   TERMINAL_TASK_RETENTION_SECONDS: 30 * 24 * 3600,
   LAST_SEEN_THROTTLE_SECONDS: 60,
+  NOTIFY_COOLDOWN_SECONDS: 60,
 };
 
 const RESERVED_NAMES = new Set([
@@ -229,6 +230,22 @@ export async function readBoundedJson(request, maxBytes) {
   } catch {
     return { error: "bad_json", status: 400 };
   }
+}
+
+const EMAIL_RE =
+  /^[a-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+export function normalizeNotifyEmail(raw) {
+  if (raw === undefined || raw === null) return { ok: true, email: null };
+  if (typeof raw !== "string") return { ok: false, email: null };
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "") return { ok: true, email: null };
+  if (trimmed.length > 254 || !EMAIL_RE.test(trimmed)) return { ok: false, email: null };
+  const [local] = trimmed.split("@");
+  if (!local || local.startsWith(".") || local.endsWith(".") || local.includes("..")) {
+    return { ok: false, email: null };
+  }
+  return { ok: true, email: trimmed };
 }
 
 export class BridgeError extends Error {

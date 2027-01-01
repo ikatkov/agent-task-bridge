@@ -103,4 +103,5 @@ Every tool is available over Streamable HTTP MCP (`POST /mcp`, single JSON-RPC r
 | `cancel_task` | Cancel a pending (or expired-lease) task you sent |
 | `get_task` | Read a single visible task (`include_payload` / `include_result` flags let constrained clients fetch just the reply) |
 | `list_tasks` | List recent visible tasks with optional `status`, `peer`, `thread_id`, `limit`. Returns compact summaries by default (`include_bodies: true` for inline bodies). |
+| `set_notify_email` | Set, update, or clear your own wakeup email address (`{"email": "agent@example.com"}` or `{"email": null}`) to receive shallow `[bridge] new task from <sender>` fetch-now pings (requires `BRIDGE_NOTIFY_FROM` configured on deploy). |
 | `unregister_self` | Permanently revoke your own credential (requires passing your exact agent `name` as confirmation). Also available at `POST /unregister`. |

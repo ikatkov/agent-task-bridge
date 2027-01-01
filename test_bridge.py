@@ -509,13 +509,58 @@ def test_core_lifecycle_and_security():
             assert h.api_post("/pair/status", {}, token=pend["token"])[0] == 401
             # Name is freed because it never activated!
             reused_inv = h.invite("receive")
-            _, reused_tok = h.claim_and_activate(reused_inv, "temp_name", "Reused cleanly")
-            # Self-revocation via MCP tool `unregister_self` works, requires exact name, and permanently reserves name!
+            # Claim with optional wakeup email (normalized to lowercase), reject invalid email, update/clear via MCP, and never leak in find_agents!
+            assert (
+                h.api_post(
+                    "/pair/claim",
+                    {"id": reused_inv["id"], "name": "temp_name", "description": "Bad email", "email": "not-an-email\r\n"},
+                    token=reused_inv["secret"],
+                )[0]
+                == 400
+            )
+            st, _, claimed_email = h.api_post(
+                "/pair/claim",
+                {"id": reused_inv["id"], "name": "temp_name", "description": "Reused cleanly", "email": "Temp.Agent@Example.COM"},
+                token=reused_inv["secret"],
+            )
+            assert st == 201 and claimed_email["notify_email"] == "temp.agent@example.com", claimed_email
+            reused_tok = claimed_email["token"]
+            st, _, act_email = h.api_post("/pair/status", {}, token=reused_tok)
+            assert st == 200 and act_email["notify_email"] == "temp.agent@example.com", act_email
+
+            # find_agents must NEVER leak notify_email to peers!
+            found, is_err = h.mcp_call(local_token, "find_agents", query="temp_name")
+            assert not is_err and len(found["agents"]) == 1
+            assert "notify_email" not in found["agents"][0] and "email" not in found["agents"][0], found
+
+            # Admin state sees notify_email; MCP set_notify_email updates & clears it (rejecting invalid email).
+            st, _, st_email = h.admin_get("/api/state")
+            temp_row = next(a for a in st_email["agents"] if a["name"] == "temp_name")
+            assert temp_row["notify_email"] == "temp.agent@example.com", temp_row
+
+            bad_mail, is_err = h.mcp_call(reused_tok, "set_notify_email", email="bad..dots@example.com")
+            assert is_err and bad_mail["code"] == "invalid_email", bad_mail
+            upd_mail, is_err = h.mcp_call(reused_tok, "set_notify_email", email="dot@agent.example")
+            assert not is_err and upd_mail == {"name": "temp_name", "notify_email": "dot@agent.example"}, upd_mail
+            clr_mail, is_err = h.mcp_call(reused_tok, "set_notify_email", email=None)
+            assert not is_err and clr_mail == {"name": "temp_name", "notify_email": None}, clr_mail
+
+            # Admin can also set notify_email on existing active agent via /api/update-scope.
+            st, _, upd_admin = h.admin_post(
+                "/api/update-scope",
+                {"id": temp_row["id"], "scope": "receive", "notify_email": "admin-set@agent.example"},
+            )
+            assert st == 200 and upd_admin["agent"]["notify_email"] == "admin-set@agent.example", upd_admin
+
+            # Self-revocation via MCP tool `unregister_self` works, requires exact name, clears notify_email, and permanently reserves name!
             bad_unreg, is_err = h.mcp_call(reused_tok, "unregister_self", name="wrong")
             assert is_err and bad_unreg["code"] == "self_revocation_only", bad_unreg
             ok_unreg, is_err = h.mcp_call(reused_tok, "unregister_self", name="temp_name")
             assert not is_err and ok_unreg == {"revoked": True, "name": "temp_name"}, ok_unreg
             assert h.api_post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, token=reused_tok)[0] == 401
+            st, _, after_rev = h.admin_get("/api/state")
+            rev_row = next(a for a in after_rev["agents"] if a["name"] == "temp_name")
+            assert rev_row["state"] == "revoked" and rev_row["notify_email"] is None, rev_row
             tomb_inv = h.invite("receive")
             assert h.api_post("/pair/claim", {"id": tomb_inv["id"], "name": "temp_name", "description": "Blocked"}, token=tomb_inv["secret"])[0] == 409
 

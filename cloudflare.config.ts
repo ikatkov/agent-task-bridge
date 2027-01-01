@@ -17,6 +17,7 @@ export default defineConfig(({ mode }) => {
   const adminDomain = (env.BRIDGE_ADMIN_DOMAIN || "bridge-admin.example.com").trim();
   const repoUrl = (env.BRIDGE_REPO_URL || "https://github.com/ikatkov/agent-task-bridge").trim();
   const buildSha = resolveBuildSha();
+  const notifyFrom = (env.BRIDGE_NOTIFY_FROM || "").trim();
 
   if (mode === "admin") {
     return {
@@ -72,9 +73,18 @@ export default defineConfig(({ mode }) => {
         TrustGate: exports.durableObject({ storage: "sqlite" }),
       },
       env: {
+        BRIDGE_PUBLIC_BASE: bindings.text(`https://${apiDomain}`),
         LEASE_SECONDS: bindings.text("600"),
         MAX_ATTEMPTS: bindings.text("3"),
         TRUST_PROMOTE_AFTER: bindings.text("3"),
+        ...(notifyFrom
+          ? {
+              NOTIFY_FROM: bindings.text(notifyFrom),
+              EMAIL: bindings.sendEmail({
+                allowedSenderAddresses: [notifyFrom],
+              }),
+            }
+          : {}),
         DB: db,
         PAIR_LIMITER: bindings.rateLimit({
           namespace: "2101",

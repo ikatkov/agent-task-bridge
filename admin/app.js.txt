@@ -1502,6 +1502,17 @@ function makeEditPanel(agent) {
   winLbl.append(winSel);
   winLbl.hidden = scopeSel.value === "receive" || trustSel.value !== "wait_then_act";
 
+  const emailLbl = make("label", "", "Wakeup email (optional)");
+  const emailInp = document.createElement("input");
+  emailInp.type = "email";
+  emailInp.placeholder = "Leave blank to disable email pings";
+  emailInp.maxLength = 254;
+  emailInp.autocomplete = "off";
+  emailInp.autocapitalize = "none";
+  emailInp.spellcheck = false;
+  emailInp.value = agent.notify_email || "";
+  emailLbl.append(emailInp);
+
   const syncTrustVisibility = () => {
     targetLbl.hidden = scopeSel.value !== "send";
     trustLbl.hidden = scopeSel.value === "receive";
@@ -1538,12 +1549,14 @@ function makeEditPanel(agent) {
 
     saveBtn.disabled = true;
     try {
+      const nextEmail = emailInp.value.trim();
       await apiPost("/api/update-scope", {
         id: agent.id,
         scope: nextScope,
         target_agent_id: nextTarget,
         trust_level: nextTrustLevel,
         trust_window_seconds: nextWindow,
+        notify_email: nextEmail || null,
       });
       editingAgentId = null;
       setNotice(`Updated permissions and trust level for ${agent.name}.`);
@@ -1560,7 +1573,7 @@ function makeEditPanel(agent) {
 
   const actions = make("div", "actions");
   actions.append(saveBtn, cancelBtn);
-  panel.append(scopeLbl, targetLbl, trustLbl, winLbl, actions);
+  panel.append(scopeLbl, targetLbl, trustLbl, winLbl, emailLbl, actions);
   return panel;
 }
 
@@ -1652,6 +1665,13 @@ function buildAgentRow(agent, { allowActions = true } = {}) {
     meta.append(badge(tb.text, tb.cls));
   }
   if (agent.target_orphaned) meta.append(badge("Orphaned target", "warn"));
+  if (agent.notify_email && !isInactive) {
+    const mailBadge = badge(`ping: ${agent.notify_email}`, "kind");
+    mailBadge.title = agent.last_notified_at
+      ? `Wakeup email pings enabled · last ping ${fmtTime(agent.last_notified_at)}`
+      : "Wakeup email pings enabled";
+    meta.append(mailBadge);
+  }
   if (agent.state === "revoked" && agent.revoked_at) {
     const rev = make("span", "", `revoked ${fmtAgo(agent.revoked_at)}`);
     rev.title = fmtTime(agent.revoked_at);
@@ -2949,6 +2969,7 @@ el("mint-form").onsubmit = async (event) => {
     return;
   }
   const ttlRaw = el("mint-ttl").value.trim();
+  const emailRaw = el("mint-email").value.trim();
   const trust_window_seconds = Number(el("mint-window").value) || 300;
   const body = {
     name: el("mint-name").value.trim(),
@@ -2958,6 +2979,7 @@ el("mint-form").onsubmit = async (event) => {
     ttl_days: ttlRaw ? Number(ttlRaw) : null,
     trust_level: mintTrustLevel,
     trust_window_seconds,
+    ...(emailRaw ? { notify_email: emailRaw } : {}),
   };
   el("mint-btn").disabled = true;
   hideMint();
@@ -2968,6 +2990,7 @@ el("mint-form").onsubmit = async (event) => {
     el("issued-mint").hidden = false;
     el("mint-name").value = "";
     el("mint-desc").value = "";
+    el("mint-email").value = "";
     el("mint-ttl").value = "";
     setNotice(`Minted token for ${issuedMint.name}.`);
     await refresh();

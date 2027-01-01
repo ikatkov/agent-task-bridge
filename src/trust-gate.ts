@@ -24,10 +24,14 @@ import {
   type BridgeTaskRecord,
 } from "./trust/bridge-adapter.ts";
 import { postTaskAtomic, recordAuditEvent, syncAgentTrustInDb } from "./db.js";
+import { maybeSendTaskNudge } from "./notify.js";
 import { LIMITS, TRUST_WINDOWS } from "./validation.js";
 
 interface TrustGateEnv {
   DB: D1Database;
+  EMAIL?: SendEmail;
+  NOTIFY_FROM?: string;
+  BRIDGE_PUBLIC_BASE?: string;
   TRUST_TEST_WAIT_SECONDS?: string;
   TRUST_PROMOTE_AFTER?: string;
   TRUST_ACCEPT_MOST_PROMOTE_AFTER?: string;
@@ -173,6 +177,16 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
           throw new Error(code);
         }
         const t = res.task;
+        if (!res.duplicate) {
+          this.ctx.waitUntil(
+            maybeSendTaskNudge(this.env, this.env.DB, {
+              recipientId: recipient.id,
+              senderName: t.sender,
+              kind: t.kind,
+              notBefore: notBefore ?? null,
+            })
+          );
+        }
         return {
           id: t.id,
           senderId: sender.id,

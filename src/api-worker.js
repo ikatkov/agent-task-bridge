@@ -21,6 +21,7 @@ import {
   isValidThreadId,
   isValidTokenFormat,
   normalizeIpKey,
+  normalizeNotifyEmail,
   parseNotBefore,
   readBoundedJson,
   timingSafeEqualString,
@@ -41,8 +42,10 @@ import {
   revokeAgent,
   runMaintenanceCron,
   touchLastSeen,
+  updateAgentNotifyEmail,
   validateInviteSecret,
 } from "./db.js";
+import { maybeSendTaskNudge } from "./notify.js";
 
 const CLAIM_TOOLS = new Set(["claim_task", "complete_task"]);
 const SEND_TOOLS = new Set(["post_task", "find_agents", "cancel_task"]);
@@ -189,6 +192,13 @@ const TOOL_SCHEMAS = [
     true,
   ],
   [
+    "set_notify_email",
+    "Set, update, or clear your own wakeup notification email address (pass null or empty string to clear). When set, the bridge sends a shallow '[bridge] new task from <sender>' ping with no payload whenever a new task is ready for you.",
+    { email: { description: "your email address, or null to disable wakeup pings" } },
+    ["email"],
+    false,
+  ],
+  [
     "unregister_self",
     "Permanently revoke your own credential on this bridge. Requires passing your exact agent name as confirmation. Only call when your user explicitly asks you to unregister.",
     { name: { ...S, description: "your exact agent name as confirmation" } },
@@ -212,7 +222,7 @@ function isToolAllowed(caller, toolName) {
   return true;
 }
 
-async function runTool(db, caller, toolName, args, config, ipKey, trustGate) {
+async function runTool(db, caller, toolName, args, config, ipKey, trustGate, env = null, ctx = null) {
   if (!args || typeof args !== "object" || Array.isArray(args)) {
     throw new BridgeError("invalid_arguments");
   }
@@ -305,6 +315,22 @@ async function runTool(db, caller, toolName, args, config, ipKey, trustGate) {
         logDenied("/tool/post_task", res.code, ipKey, caller.id);
         const httpStatus = res.status || (res.code === "queue_or_sender_limit" ? 429 : 400);
         throw new BridgeError(res.code, httpStatus);
+      }
+      if (!res.duplicate && env && ctx) {
+        const rec = await db
+          .prepare("SELECT id FROM agents WHERE lower(name) = lower(?1)")
+          .bind(res.task.recipient)
+          .first();
+        if (rec?.id) {
+          ctx.waitUntil(
+            maybeSendTaskNudge(env, db, {
+              recipientId: rec.id,
+              senderName: res.task.sender,
+              kind: res.task.kind,
+              notBefore: nb,
+            })
+          );
+        }
       }
       return { duplicate: res.duplicate, task: res.task };
     }
@@ -463,6 +489,22 @@ async function runTool(db, caller, toolName, args, config, ipKey, trustGate) {
       return { tasks: merged };
     }
 
+    case "set_notify_email": {
+      if (Object.keys(args).length !== 1 || !("email" in args)) {
+        throw new BridgeError("invalid_arguments");
+      }
+      const norm = normalizeNotifyEmail(args.email);
+      if (!norm.ok) throw new BridgeError("invalid_email");
+      const updated = await updateAgentNotifyEmail(db, caller.id, norm.email, {
+        type: "agent",
+        id: caller.id,
+        label: caller.name,
+        ip: ipKey,
+      });
+      if (!updated) throw new BridgeError("unauthorized", 401);
+      return { name: updated.name, notify_email: updated.notify_email ?? null };
+    }
+
     case "unregister_self": {
       if (Object.keys(args).length !== 1 || args.name !== caller.name) {
         throw new BridgeError("self_revocation_only", 403);
@@ -489,7 +531,7 @@ async function runTool(db, caller, toolName, args, config, ipKey, trustGate) {
   }
 }
 
-async function handleMcpRpc(msg, db, caller, config, ipKey, trustGate) {
+async function handleMcpRpc(msg, db, caller, config, ipKey, trustGate, env = null, ctx = null) {
   const { method, id, params = {} } = msg;
   if (id === undefined || id === null) return null; // JSON-RPC notification
   if (!params || typeof params !== "object" || Array.isArray(params)) {
@@ -522,7 +564,7 @@ async function handleMcpRpc(msg, db, caller, config, ipKey, trustGate) {
     }
     try {
       const args = params.arguments === undefined ? {} : params.arguments;
-      const out = await runTool(db, caller, toolName, args, config, ipKey, trustGate);
+      const out = await runTool(db, caller, toolName, args, config, ipKey, trustGate, env, ctx);
       return ok({ content: [{ type: "text", text: JSON.stringify(out) }], isError: false });
     } catch (err) {
       const code = err instanceof BridgeError ? err.code : "internal_error";
@@ -640,20 +682,28 @@ async function handleFetch(request, env, ctx) {
     if (parsed.error) return json({ code: parsed.error }, parsed.status);
     const body = parsed.body;
     if (!body || typeof body !== "object" || Array.isArray(body)) return json({ code: "invalid_request" }, 400);
-    const allowedKeys = Object.keys(body).every((k) => k === "name" || k === "description");
+    const allowedKeys = Object.keys(body).every((k) => k === "name" || k === "description" || k === "email");
     const name = body.name;
     const desc = body.description === undefined ? "" : body.description;
-    if (!allowedKeys || !isValidAgentName(name) || !isValidDescription(desc, { allowEmpty: true })) {
+    const emailNorm = normalizeNotifyEmail(body.email);
+    if (!allowedKeys || !isValidAgentName(name) || !isValidDescription(desc, { allowEmpty: true }) || !emailNorm.ok) {
       return json({ code: "invalid_request" }, 400);
     }
     const created = await registerLocalAgent(
       env.DB,
-      { name, description: desc.trim() },
+      { name, description: desc.trim(), notifyEmail: emailNorm.email },
       { type: "registration", label: "registration", ip: ipNorm }
     );
     if (!created) return json({ code: "name_unavailable" }, 409);
     return json(
-      { id: created.id, name: created.name, description: created.description, scope: created.scope, token: created.token },
+      {
+        id: created.id,
+        name: created.name,
+        description: created.description,
+        scope: created.scope,
+        notify_email: created.notify_email ?? null,
+        token: created.token,
+      },
       201
     );
   }
@@ -662,14 +712,21 @@ async function handleFetch(request, env, ctx) {
     const parsed = await readBoundedJson(request, LIMITS.SMALL_BODY);
     if (parsed.error) return json({ code: parsed.error }, parsed.status);
     const body = parsed.body;
+    const keys = body && typeof body === "object" && !Array.isArray(body) ? Object.keys(body) : [];
+    const allowedClaimKeys = keys.every((k) => k === "id" || k === "name" || k === "description" || k === "email");
+    const emailNorm = normalizeNotifyEmail(body?.email);
     if (
       !body ||
       typeof body !== "object" ||
       Array.isArray(body) ||
-      Object.keys(body).length !== 3 ||
+      !allowedClaimKeys ||
+      !("id" in body) ||
+      !("name" in body) ||
+      !("description" in body) ||
       !isValidId(body.id) ||
       !isValidAgentName(body.name) ||
-      !isValidDescription(body.description)
+      !isValidDescription(body.description) ||
+      !emailNorm.ok
     ) {
       return json({ code: "invalid_request" }, 400);
     }
@@ -683,6 +740,7 @@ async function handleFetch(request, env, ctx) {
         secretHash: validInvite.secretHash,
         name: body.name,
         description: body.description.trim(),
+        notifyEmail: emailNorm.email,
       },
       { type: "invite", id: validInvite.id, label: "invite:" + validInvite.id.slice(0, 8), ip: ipNorm }
     );
@@ -694,6 +752,7 @@ async function handleFetch(request, env, ctx) {
         description: claimed.description,
         scope: claimed.scope,
         target: claimed.target_name,
+        notify_email: claimed.notify_email ?? null,
         state: claimed.state,
         expires_at: claimed.expires_at,
         token: claimed.token,
@@ -739,6 +798,7 @@ async function handleFetch(request, env, ctx) {
       description: current.description,
       scope: current.scope,
       target: current.target_name ?? null,
+      notify_email: current.notify_email ?? null,
       state: current.state,
     });
   }
@@ -795,7 +855,7 @@ async function handleFetch(request, env, ctx) {
 
   if (restTool) {
     try {
-      const out = await runTool(env.DB, caller, restTool, body, config, ipNorm, trustGate);
+      const out = await runTool(env.DB, caller, restTool, body, config, ipNorm, trustGate, env, ctx);
       return json(out, 200);
     } catch (err) {
       if (err instanceof BridgeError) {
@@ -805,6 +865,6 @@ async function handleFetch(request, env, ctx) {
     }
   }
 
-  const reply = await handleMcpRpc(body, env.DB, caller, config, ipNorm, trustGate);
+  const reply = await handleMcpRpc(body, env.DB, caller, config, ipNorm, trustGate, env, ctx);
   return reply ? json(reply, 200) : new Response(null, { status: 202, headers: PRIVACY_HEADERS });
 }

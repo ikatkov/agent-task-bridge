@@ -198,7 +198,7 @@ export async function revokeAgent(db, agentId, actor, now = nowSec(), nowF = now
       ? db
           .prepare(
             `UPDATE agents
-             SET state = 'revoked', token_hash = NULL, revoked_at = ?1
+             SET state = 'revoked', token_hash = NULL, notify_email = NULL, last_notified_at = NULL, revoked_at = ?1
              WHERE id = ?2 AND ${cond}
              RETURNING id, name, 'revoked' AS outcome`
           )
@@ -206,7 +206,7 @@ export async function revokeAgent(db, agentId, actor, now = nowSec(), nowF = now
       : db
           .prepare(
             `UPDATE agents
-             SET state = 'revoked', token_hash = NULL, revoked_at = ?1
+             SET state = 'revoked', token_hash = NULL, notify_email = NULL, last_notified_at = NULL, revoked_at = ?1
              WHERE id = ?2 AND ${cond}
              RETURNING id, name, 'revoked' AS outcome`
           )
@@ -282,7 +282,7 @@ export async function revokeAgent(db, agentId, actor, now = nowSec(), nowF = now
     db
       .prepare(
         `UPDATE agents
-         SET state = 'revoked', token_hash = NULL, revoked_at = ?1
+         SET state = 'revoked', token_hash = NULL, notify_email = NULL, last_notified_at = NULL, revoked_at = ?1
          WHERE id = ?2 AND state = 'active'
          RETURNING id, name, 'revoked' AS outcome`
       )
@@ -487,7 +487,7 @@ export async function authenticateAgent(db, token, { allowPending = false } = {}
     .prepare(
       `SELECT a.id, a.invite_id, a.name, a.description, a.scope, a.target_agent_id,
               t.name AS target_name, a.enrollment, a.state, a.expires_at, a.created_at, a.last_seen_at,
-              a.trust_level, a.trust_window_seconds, a.trust_revision
+              a.trust_level, a.trust_window_seconds, a.trust_revision, a.notify_email
        FROM agents a
        LEFT JOIN agents t ON t.id = a.target_agent_id
        WHERE a.token_hash = ?1
@@ -601,7 +601,7 @@ export async function validateInviteSecret(db, inviteId, secret) {
   return row ? { ...row, secretHash } : null;
 }
 
-export async function claimInvite(db, { inviteId, secretHash, name, description }, actor) {
+export async function claimInvite(db, { inviteId, secretHash, name, description, notifyEmail = null }, actor) {
   const a = requireActor(actor);
   const now = nowSec();
   await sweepExpired(db, now);
@@ -614,12 +614,12 @@ export async function claimInvite(db, { inviteId, secretHash, name, description 
       .prepare(
         `INSERT INTO agents (
            id, invite_id, name, description, scope, target_agent_id,
-           trust_level, trust_window_seconds,
+           trust_level, trust_window_seconds, notify_email,
            enrollment, state, token_hash, expires_at, created_at
          )
          SELECT
            ?1, i.id, ?2, ?3, i.scope, i.target_agent_id,
-           i.trust_level, i.trust_window_seconds,
+           i.trust_level, i.trust_window_seconds, ?9,
            'invite', 'pending', ?4, i.expires_at, ?5
          FROM invites i
          LEFT JOIN agents t ON t.id = i.target_agent_id
@@ -639,9 +639,9 @@ export async function claimInvite(db, { inviteId, secretHash, name, description 
                )
            ) < ?8
          ON CONFLICT DO NOTHING
-         RETURNING id, invite_id, name, description, scope, target_agent_id, trust_level, trust_window_seconds, enrollment, state, expires_at, created_at`
+         RETURNING id, invite_id, name, description, scope, target_agent_id, trust_level, trust_window_seconds, notify_email, enrollment, state, expires_at, created_at`
       )
-      .bind(agentId, name, description, tokenHash, now, inviteId, secretHash, LIMITS.MAX_EXTERNAL_AGENTS),
+      .bind(agentId, name, description, tokenHash, now, inviteId, secretHash, LIMITS.MAX_EXTERNAL_AGENTS, notifyEmail),
     db
       .prepare(
         `DELETE FROM invites
@@ -653,7 +653,7 @@ export async function claimInvite(db, { inviteId, secretHash, name, description 
       .prepare(
         `INSERT INTO audit_log (at, actor_type, actor_id, actor_label, event, subject_type, subject_id, subject_label, detail, ip)
          SELECT ?1, ?2, ?3, ?4, 'invite.claimed', 'agent', id, name,
-           json_object('scope', scope, 'target_id', target_agent_id, 'invite_id', invite_id), ?5
+           json_object('scope', scope, 'target_id', target_agent_id, 'invite_id', invite_id, 'has_email', CASE WHEN notify_email IS NOT NULL THEN 1 ELSE 0 END), ?5
          FROM agents
          WHERE id = ?6 AND invite_id = ?7`
       )
@@ -703,7 +703,7 @@ export async function activatePendingAgent(db, tokenHash, actor) {
         `UPDATE agents
          SET state = 'active', expires_at = NULL, last_seen_at = ?1
          WHERE ${guard}
-         RETURNING id, invite_id, name, description, scope, target_agent_id, enrollment, state, expires_at, created_at, last_seen_at`
+         RETURNING id, invite_id, name, description, scope, target_agent_id, notify_email, enrollment, state, expires_at, created_at, last_seen_at`
       )
       .bind(now, tokenHash),
   ]);
@@ -719,7 +719,7 @@ export async function activatePendingAgent(db, tokenHash, actor) {
   return { ...activated, target_name: targetName };
 }
 
-export async function registerLocalAgent(db, { name, description }, actor) {
+export async function registerLocalAgent(db, { name, description, notifyEmail = null }, actor) {
   const a = requireActor(actor);
   const now = nowSec();
   await sweepExpired(db, now);
@@ -731,15 +731,15 @@ export async function registerLocalAgent(db, { name, description }, actor) {
     db
       .prepare(
         `INSERT INTO agents (
-           id, name, description, scope, target_agent_id,
+           id, name, description, scope, target_agent_id, notify_email,
            enrollment, state, token_hash, expires_at, created_at, last_seen_at
          )
-         SELECT ?1, ?2, ?3, 'exchange', NULL, 'register', 'active', ?4, NULL, ?5, ?5
+         SELECT ?1, ?2, ?3, 'exchange', NULL, ?7, 'register', 'active', ?4, NULL, ?5, ?5
          WHERE (SELECT count(*) FROM agents WHERE enrollment = 'register' AND state = 'active') < ?6
          ON CONFLICT DO NOTHING
-         RETURNING id, name, description, scope, enrollment, state, created_at`
+         RETURNING id, name, description, scope, notify_email, enrollment, state, created_at`
       )
-      .bind(agentId, name, description, tokenHash, now, LIMITS.MAX_LOCAL_AGENTS),
+      .bind(agentId, name, description, tokenHash, now, LIMITS.MAX_LOCAL_AGENTS, notifyEmail),
     db
       .prepare(
         `INSERT INTO audit_log (at, actor_type, actor_id, actor_label, event, subject_type, subject_id, subject_label, ip)
@@ -766,6 +766,7 @@ export async function mintAgent(
     ttlSeconds = null,
     trustLevel = "autonomous",
     trustWindowSeconds = 300,
+    notifyEmail = null,
   },
   actor
 ) {
@@ -782,10 +783,10 @@ export async function mintAgent(
       .prepare(
         `INSERT INTO agents (
            id, name, description, scope, target_agent_id,
-           trust_level, trust_window_seconds,
+           trust_level, trust_window_seconds, notify_email,
            enrollment, state, token_hash, expires_at, created_at
          )
-         SELECT ?1, ?2, ?3, ?4, ?5, ?10, ?11, 'mint', 'active', ?6, ?7, ?8
+         SELECT ?1, ?2, ?3, ?4, ?5, ?10, ?11, ?12, 'mint', 'active', ?6, ?7, ?8
          WHERE (
            SELECT count(*) FROM agents
            WHERE enrollment IN ('invite', 'mint')
@@ -804,7 +805,7 @@ export async function mintAgent(
            )
          )
          ON CONFLICT DO NOTHING
-         RETURNING id, name, description, scope, target_agent_id, trust_level, trust_window_seconds, trust_revision, enrollment, state, expires_at, created_at`
+         RETURNING id, name, description, scope, target_agent_id, trust_level, trust_window_seconds, trust_revision, notify_email, enrollment, state, expires_at, created_at`
       )
       .bind(
         agentId,
@@ -817,7 +818,8 @@ export async function mintAgent(
         now,
         LIMITS.MAX_EXTERNAL_AGENTS,
         trustLevel,
-        trustWindowSeconds
+        trustWindowSeconds,
+        notifyEmail
       ),
     db
       .prepare(
@@ -896,6 +898,7 @@ export async function listAdminState(db) {
       .prepare(
         `SELECT a.id, a.name, a.description, a.scope, a.target_agent_id,
                 a.trust_level, a.trust_window_seconds, a.trust_revision,
+                a.notify_email, a.last_notified_at,
                 t.name AS target_name,
                 CASE WHEN a.scope = 'send' AND (
                        t.id IS NULL OR t.state != 'active' OR t.scope = 'send'
@@ -1074,12 +1077,14 @@ export async function adminCancelTask(db, taskId, actor) {
 export async function updateAgentScope(
   db,
   agentId,
-  { scope, targetAgentId = null, trustLevel = null, trustWindowSeconds = null },
+  { scope, targetAgentId = null, trustLevel = null, trustWindowSeconds = null, notifyEmail = undefined },
   actor
 ) {
   const a = requireActor(actor);
   const now = nowSec();
   const nowF = nowFloat();
+  const updateEmail = notifyEmail !== undefined ? 1 : 0;
+  const emailVal = notifyEmail === undefined ? null : notifyEmail;
 
   const guard = `
     id = ?3
@@ -1113,6 +1118,7 @@ export async function updateAgentScope(
              'to_target', ?2,
              'to_trust_level', COALESCE(?9, trust_level),
              'to_trust_window_seconds', COALESCE(?10, trust_window_seconds),
+             'has_email', CASE WHEN ?11 = 1 THEN (CASE WHEN ?12 IS NOT NULL THEN 1 ELSE 0 END) ELSE (CASE WHEN notify_email IS NOT NULL THEN 1 ELSE 0 END) END,
              'tasks_failed', CASE WHEN ?1 = 'send' THEN (SELECT count(*) FROM tasks WHERE recipient_id = agents.id AND status IN ('pending', 'claimed')) ELSE 0 END,
              'tasks_cancelled', CASE WHEN ?1 = 'receive' THEN (SELECT count(*) FROM tasks WHERE sender_id = agents.id AND (status = 'pending' OR (status = 'claimed' AND lease_until <= ?8)))
                                      WHEN ?1 = 'send' THEN (SELECT count(*) FROM tasks WHERE sender_id = agents.id AND recipient_id != ?2 AND (status = 'pending' OR (status = 'claimed' AND lease_until <= ?8)))
@@ -1121,18 +1127,20 @@ export async function updateAgentScope(
          FROM agents
          WHERE ${guard}`
       )
-      .bind(scope, targetAgentId, agentId, now, a.type, a.id, a.label, nowF, trustLevel, trustWindowSeconds),
+      .bind(scope, targetAgentId, agentId, now, a.type, a.id, a.label, nowF, trustLevel, trustWindowSeconds, updateEmail, emailVal),
     db
       .prepare(
         `UPDATE agents
          SET scope = ?1,
              target_agent_id = ?2,
              trust_level = COALESCE(?5, trust_level),
-             trust_window_seconds = COALESCE(?6, trust_window_seconds)
+             trust_window_seconds = COALESCE(?6, trust_window_seconds),
+             notify_email = CASE WHEN ?7 = 1 THEN ?8 ELSE notify_email END,
+             last_notified_at = CASE WHEN ?7 = 1 AND COALESCE(notify_email, '') != COALESCE(?8, '') THEN NULL ELSE last_notified_at END
          WHERE ${guard}
-         RETURNING id, name, description, scope, target_agent_id, trust_level, trust_window_seconds, trust_revision, enrollment, state, expires_at`
+         RETURNING id, name, description, scope, target_agent_id, trust_level, trust_window_seconds, trust_revision, notify_email, enrollment, state, expires_at`
       )
-      .bind(scope, targetAgentId, agentId, now, trustLevel, trustWindowSeconds),
+      .bind(scope, targetAgentId, agentId, now, trustLevel, trustWindowSeconds, updateEmail, emailVal),
     db
       .prepare(
         `UPDATE tasks
@@ -1172,6 +1180,37 @@ export async function updateAgentScope(
 
   const updated = updRes.results?.[0] || null;
   if (updated) logAuditMirror("agent.scope_changed", a, { type: "agent", id: updated.id, label: updated.name }, { to_scope: scope, to_target: targetAgentId });
+  return updated;
+}
+
+export async function updateAgentNotifyEmail(db, agentId, notifyEmail, actor) {
+  const a = requireActor(actor);
+  const now = nowSec();
+  const guard = `id = ?1 AND state = 'active' AND (expires_at IS NULL OR expires_at > ?2)`;
+  const [, updRes] = await db.batch([
+    db
+      .prepare(
+        `INSERT INTO audit_log (at, actor_type, actor_id, actor_label, event, subject_type, subject_id, subject_label, detail, ip)
+         SELECT ?2, ?3, ?4, ?5, 'agent.email_updated', 'agent', id, name,
+           json_object('has_email', CASE WHEN ?6 IS NOT NULL THEN 1 ELSE 0 END), ?7
+         FROM agents
+         WHERE ${guard}`
+      )
+      .bind(agentId, now, a.type, a.id, a.label, notifyEmail, a.ip),
+    db
+      .prepare(
+        `UPDATE agents
+         SET notify_email = ?3,
+             last_notified_at = NULL
+         WHERE ${guard}
+         RETURNING id, name, notify_email`
+      )
+      .bind(agentId, now, notifyEmail),
+  ]);
+  const updated = updRes.results?.[0] || null;
+  if (updated) {
+    logAuditMirror("agent.email_updated", a, { type: "agent", id: updated.id, label: updated.name }, { has_email: Boolean(notifyEmail) });
+  }
   return updated;
 }
 
@@ -1361,7 +1400,15 @@ export async function claimTaskAtomic(db, caller, leaseSeconds) {
       .bind(nowF + leaseSeconds, nowF, caller.id, now),
   ]);
 
-  return { task: formatTask(claimRes.results?.[0] || null) };
+  const claimed = claimRes.results?.[0] || null;
+  if (!claimed) {
+    // Inbox drained — re-arm email wakeup so the next incoming task nudges immediately.
+    await db
+      .prepare("UPDATE agents SET last_notified_at = NULL WHERE id = ?1 AND last_notified_at IS NOT NULL")
+      .bind(caller.id)
+      .run();
+  }
+  return { task: formatTask(claimed) };
 }
 
 export async function completeTaskAtomic(db, caller, { id, attempt, result, status, includeBodies = false }) {

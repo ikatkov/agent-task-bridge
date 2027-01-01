@@ -19,6 +19,7 @@ import {
   isValidTaskId,
   isValidTrustLevel,
   isValidTrustWindow,
+  normalizeNotifyEmail,
   normalizeTrustSettings,
   readBoundedJson,
 } from "../src/validation.js";
@@ -303,6 +304,7 @@ export default {
             ttl_days = null,
             trust_level,
             trust_window_seconds,
+            notify_email,
           } = body;
           const allowed = Object.keys(body).every((k) =>
             [
@@ -313,13 +315,16 @@ export default {
               "ttl_days",
               "trust_level",
               "trust_window_seconds",
+              "notify_email",
             ].includes(k)
           );
+          const emailNorm = normalizeNotifyEmail(notify_email);
           if (
             !allowed ||
             !isValidAgentName(name) ||
             !isValidDescription(description) ||
-            !isValidScope(scope)
+            !isValidScope(scope) ||
+            !emailNorm.ok
           ) {
             return reject(400, "invalid_request");
           }
@@ -345,6 +350,7 @@ export default {
               ttlSeconds,
               trustLevel: trust.trustLevel,
               trustWindowSeconds: trust.trustWindowSeconds,
+              notifyEmail: emailNorm.email,
             },
             actor
           );
@@ -358,6 +364,7 @@ export default {
               target_agent_id: created.target_agent_id,
               trust_level: created.trust_level,
               trust_window_seconds: created.trust_window_seconds,
+              notify_email: created.notify_email ?? null,
               expires_at: created.expires_at,
               mcp_url: base + "/mcp",
               token: created.token,
@@ -440,11 +447,14 @@ export default {
             target_agent_id = null,
             trust_level,
             trust_window_seconds,
+            notify_email,
           } = body;
           const allowed = Object.keys(body).every((k) =>
-            ["id", "scope", "target_agent_id", "trust_level", "trust_window_seconds"].includes(k)
+            ["id", "scope", "target_agent_id", "trust_level", "trust_window_seconds", "notify_email"].includes(k)
           );
-          if (!allowed || !isValidId(id) || !isValidScope(scope)) return reject(400, "invalid_request");
+          const hasEmailKey = Object.prototype.hasOwnProperty.call(body, "notify_email");
+          const emailNorm = hasEmailKey ? normalizeNotifyEmail(notify_email) : { ok: true, email: undefined };
+          if (!allowed || !isValidId(id) || !isValidScope(scope) || !emailNorm.ok) return reject(400, "invalid_request");
           if (scope === "send" ? !isValidId(target_agent_id) || target_agent_id === id : target_agent_id !== null) {
             return reject(400, "invalid_request");
           }
@@ -476,6 +486,7 @@ export default {
               targetAgentId: target_agent_id,
               trustLevel,
               trustWindowSeconds,
+              notifyEmail: hasEmailKey ? emailNorm.email : undefined,
             },
             actor
           );

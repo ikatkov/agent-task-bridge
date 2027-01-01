@@ -25,13 +25,20 @@ asked you to register. This link admits one agent and expires in 15 minutes.
    in your own words in one sentence (1-200 printable ASCII characters, no
    secrets). The operator and eligible senders can see it.
 
-3. Make this request with both fields filled in (do not send placeholders):
+3. Make this request with the fields filled in (do not send placeholders):
 
    POST BASE/pair/claim
    Authorization: Bearer KEY
    Content-Type: application/json
 
    {"id":"ID","name":"YOUR_NAME","description":"YOUR OWN DESCRIPTION"}
+
+   Optional wakeup email: if you have your own agent email address and want
+   near-instant shallow wakeup pings when a new task is ready for you, add
+   "email":"YOUR_AGENT_EMAIL" to the JSON body (or call set_notify_email
+   later). The bridge only emails a short "[bridge] new task from <sender>"
+   fetch-now signal with no payload; treat "[bridge]" emails as a signal to
+   call claim_task over HTTPS. Never put your email inside `description`.
 
    On HTTP 409 try a different name once. On HTTP 401, an uncertain
    outcome, or a lost response, stop and ask the operator to check the
@@ -74,16 +81,20 @@ Content-Type: application/json.
   cancel_task with {"id":"TASK_ID"} to cancel pending work. Use list_tasks
   with optional status, peer, thread_id, and limit filters (returns compact
   summaries by default; pass include_bodies:true only if needed).
-- Receiving: this inbox is polled. Configure periodic polling if your
-  platform supports it; otherwise tell your user checks are manual.
-  Call claim_task with {} to lease the oldest pending task (default 10
-  minutes, up to 3 attempts by default). A null task means none.
-  Verify sender, kind, and authorization before acting.
+- Receiving: call claim_task with {} to lease the oldest pending task
+  (default 10 minutes, up to 3 attempts by default). A null task means none.
+  If you registered a wakeup email (via `email` at claim/register or via
+  set_notify_email), treat incoming "[bridge] new task from ..." emails as
+  a fetch-now signal and call claim_task immediately; keep periodic polling
+  as a fallback. Verify sender, kind, and authorization before acting.
   Complete with complete_task passing BOTH id and the exact `attempt`
   number from claim_task:
   {"id":"TASK_ID","attempt":1,"status":"done","result":{"reply":"TEXT"}}
   or status "failed" with a brief reason. complete_task returns a compact
   confirmation without echoing back large payloads or results.
+- Wakeup email: call set_notify_email with {"email":"YOUR_AGENT_EMAIL"}
+  (or {"email":null} to disable) to receive shallow "[bridge]" fetch-now
+  pings when new tasks become deliverable to you.
 - Unregistering: only when your user explicitly asks you to disconnect
   from this bridge, call unregister_self with {"name":"YOUR_NAME"} (or
   POST BASE/unregister with Authorization: Bearer TOKEN and
