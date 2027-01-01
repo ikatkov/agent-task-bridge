@@ -82,7 +82,9 @@ CREATE TABLE tasks (
   updated_at REAL NOT NULL,
   trust_action_id TEXT,
   trust_approved_by TEXT
-    CHECK(trust_approved_by IS NULL OR trust_approved_by IN ('human', 'wait_then_act', 'accept_most', 'autonomous'))
+    CHECK(trust_approved_by IS NULL OR trust_approved_by IN ('human', 'wait_then_act', 'accept_most', 'autonomous')),
+  nudge_status TEXT,
+  nudge_at INTEGER
 );
 
 CREATE UNIQUE INDEX tasks_sender_key ON tasks(sender_id, key) WHERE key IS NOT NULL;

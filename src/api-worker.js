@@ -110,11 +110,19 @@ function formatTrustActionAsTask(action, { includePayload = false, includeResult
   return out;
 }
 
-const json = (body, status = 200, headers = {}) =>
-  new Response(JSON.stringify(body), {
+const utf8Encoder = new TextEncoder();
+const json = (body, status = 200, headers = {}) => {
+  const bytes = utf8Encoder.encode(JSON.stringify(body));
+  return new Response(bytes, {
     status,
-    headers: { "Content-Type": "application/json; charset=utf-8", ...PRIVACY_HEADERS, ...headers },
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": String(bytes.byteLength),
+      ...PRIVACY_HEADERS,
+      ...headers,
+    },
   });
+};
 
 function logDenied(path, code, ipKey, agentId = null) {
   try {

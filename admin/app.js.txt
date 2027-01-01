@@ -953,6 +953,56 @@ function agentDisplayLabel(agent) {
   return agent.alias || agent.name || (agent.id ? agent.id.slice(0, 8) : "");
 }
 
+function formatPatternLabel(patternKey, patternFields = null) {
+  if (patternFields && patternFields.recipient && patternFields.kind) {
+    return `${patternFields.recipient} · ${patternFields.kind}`;
+  }
+  const raw = String(patternKey || "");
+  const sep = raw.indexOf(":");
+  if (sep > 0) {
+    const recKey = raw.slice(0, sep);
+    const kind = raw.slice(sep + 1);
+    const match = (currentState?.agents || []).find((a) => a.id === recKey);
+    if (match) return `${agentDisplayLabel(match)} · ${kind}`;
+    if (/^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(recKey)) return `${recKey.slice(0, 8)} · ${kind}`;
+    return `${recKey} · ${kind}`;
+  }
+  return raw || "—";
+}
+
+function makeNudgeBadge(t) {
+  const s = t.nudge_status;
+  if (!s) return null;
+  if (s === "sent") {
+    const when = t.nudge_at ? ` · ${fmtShortTime(new Date(t.nudge_at * 1000).toISOString())}` : "";
+    const b = badge(`Wakeup emailed${when}`, "done");
+    b.title = t.nudge_at ? `Wakeup email sent at ${fmtTime(t.nudge_at)}` : "Wakeup email sent";
+    return b;
+  }
+  if (s.startsWith("failed:")) {
+    const errCode = s.slice(7) || "error";
+    const b = badge(`Wakeup email failed (${errCode})`, "warn");
+    b.title = `Cloudflare Email Service error: ${errCode}`;
+    return b;
+  }
+  if (s === "cooldown") {
+    const b = badge("Wakeup skipped (cooldown)", "cancelled");
+    b.title = "Another wakeup ping was already sent to this agent within the last 60 seconds";
+    return b;
+  }
+  if (s === "no_email") {
+    const b = badge("No wakeup email", "cancelled");
+    b.title = "Recipient has no wakeup email configured";
+    return b;
+  }
+  if (s === "scheduled") {
+    const b = badge("Wakeup skipped (scheduled)", "cancelled");
+    b.title = "Future not_before task — wakeup email is not sent early";
+    return b;
+  }
+  return null;
+}
+
 function populateTargetSelect(selectEl, receivers) {
   const previous = selectEl.value;
   selectEl.replaceChildren();
@@ -1296,52 +1346,56 @@ function makeStatusRow(t, leaseExpired) {
 }
 
 function makeTrustFooter(t) {
-  if (!t.trust_action_id) return null;
+  const nudgeBadge = makeNudgeBadge(t);
   const info = t.trust || {};
   const source = info.approval_source || t.trust_approved_by || null;
-  if (!source) return null;
+  if (!t.trust_action_id && !nudgeBadge) return null;
+  if (!source && !nudgeBadge) return null;
 
   const foot = make("div", "msg-trust-foot");
-  const isAuto = source === "wait_then_act" || source === "accept_most" || source === "autonomous";
-  let label = "";
-  if (info.released_by) {
-    label = `Released by ${info.released_by} before due time`;
-  } else if (source === "human") {
-    label = "Approved by you";
-  } else if (source === "wait_then_act") {
-    label = "Queued by Wait, then act; no one stopped it";
-  } else if (source === "accept_most") {
-    label = "Approved automatically by Accept most (familiar)";
-  } else if (source === "autonomous") {
-    label = "Approved automatically by Autonomous";
-  }
-  foot.append(make("span", "", label));
+  if (nudgeBadge) foot.append(nudgeBadge);
+  if (t.trust_action_id && source) {
+    const isAuto = source === "wait_then_act" || source === "accept_most" || source === "autonomous";
+    let label = "";
+    if (info.released_by) {
+      label = `Released early by ${info.released_by}`;
+    } else if (source === "human") {
+      label = "Approved by you";
+    } else if (source === "wait_then_act") {
+      label = "Queued by Wait, then act; no one stopped it";
+    } else if (source === "accept_most") {
+      label = "Approved automatically by Accept most (familiar)";
+    } else if (source === "autonomous") {
+      label = "Approved automatically by Autonomous";
+    }
+    foot.append(make("span", "", label));
 
-  const whyBtn = makeButton("text-link-btn", "Explain why", () => openWhyPanel(t.trust_action_id));
-  foot.append(whyBtn);
+    const whyBtn = makeButton("text-link-btn", "Explain why", () => openWhyPanel(t.trust_action_id));
+    foot.append(whyBtn);
 
-  if (info.should_have_asked) {
-    const moved = info.should_have_asked.toRung;
-    const msg = moved
-      ? `Moved down to ${trustLevelMeta(moved).name}`
-      : "Noted (already below approver)";
-    foot.append(badge(msg, "warn"));
-  } else if (isAuto && t.status === "done" && info.can_say_should_have_asked) {
-    const shaBtn = makeButton("text-link-btn warn-btn", "Should have asked me", async () => {
-      shaBtn.disabled = true;
-      try {
-        const res = await apiPost("/api/review/should-have-asked", { id: t.trust_action_id });
-        const msg = res.moved_to
-          ? `Moved ${t.sender} down to ${trustLevelMeta(res.moved_to).name}. Its record starts again.`
-          : `Noted for ${t.sender}. Its record starts again.`;
-        setNotice(msg);
-        await refresh();
-      } catch (e) {
-        setNotice("Could not record feedback: " + e.message, true);
-        shaBtn.disabled = false;
-      }
-    });
-    foot.append(shaBtn);
+    if (info.should_have_asked) {
+      const moved = info.should_have_asked.toRung;
+      const msg = moved
+        ? `Moved down to ${trustLevelMeta(moved).name}`
+        : "Noted (already below approver)";
+      foot.append(badge(msg, "warn"));
+    } else if (isAuto && t.status === "done" && info.can_say_should_have_asked) {
+      const shaBtn = makeButton("text-link-btn warn-btn", "Should have asked me", async () => {
+        shaBtn.disabled = true;
+        try {
+          const res = await apiPost("/api/review/should-have-asked", { id: t.trust_action_id });
+          const msg = res.moved_to
+            ? `Moved ${t.sender} down to ${trustLevelMeta(res.moved_to).name}. Its record starts again.`
+            : `Noted for ${t.sender}. Its record starts again.`;
+          setNotice(msg);
+          await refresh();
+        } catch (e) {
+          setNotice("Could not record feedback: " + e.message, true);
+          shaBtn.disabled = false;
+        }
+      });
+      foot.append(shaBtn);
+    }
   }
   return foot;
 }
@@ -1390,6 +1444,8 @@ function renderMessagesView(tasks) {
       Boolean(t.payload_truncated),
       Boolean(t.result_truncated),
       t.trust_approved_by || null,
+      t.nudge_status || null,
+      t.nudge_at || null,
       Boolean(t.trust?.can_say_should_have_asked),
       t.trust?.should_have_asked?.toRung || null,
     ]),
@@ -1547,7 +1603,7 @@ function makeEditPanel(agent) {
   winLbl.append(winSel);
   winLbl.hidden = scopeSel.value === "receive" || trustSel.value !== "wait_then_act";
 
-  const emailLbl = make("label", "", "Wakeup email (optional)");
+  const emailLbl = make("label", "full-span", "Wakeup email (optional)");
   const emailInp = document.createElement("input");
   emailInp.type = "email";
   emailInp.placeholder = "Leave blank to disable email pings";
@@ -2190,7 +2246,9 @@ function renderReviewQueue() {
         for (const p of patterns.slice(0, 6)) {
           const cls = p.familiar ? "pattern-chip familiar" : p.corrected ? "pattern-chip corrected" : "pattern-chip";
           const suffix = p.familiar ? `✓ ${p.count}` : p.corrected ? "reset" : `${p.count}/${p.needed}`;
-          pRow.append(make("span", cls, `${p.patternKey} (${suffix})`));
+          const chip = make("span", cls, `${formatPatternLabel(p.patternKey)} (${suffix})`);
+          chip.title = p.patternKey;
+          pRow.append(chip);
         }
         li.append(pRow);
       }
@@ -2593,7 +2651,9 @@ function renderSidePanel() {
       for (const p of patterns) {
         const cls = p.familiar ? "pattern-chip familiar" : p.corrected ? "pattern-chip corrected" : "pattern-chip";
         const suffix = p.familiar ? `familiar (${p.count})` : p.corrected ? "reset after correction" : `${p.count}/${p.needed}`;
-        pRow.append(make("span", cls, `${p.patternKey} · ${suffix}`));
+        const chip = make("span", cls, `${formatPatternLabel(p.patternKey)} · ${suffix}`);
+        chip.title = p.patternKey;
+        pRow.append(chip);
       }
       patSec.append(pRow);
     }
@@ -2602,19 +2662,23 @@ function renderSidePanel() {
     const x = sidePanelState.explanation;
     const a = x.action;
     const facts = a.spec?.facts || {};
-    if (x.approved_by_level) {
+    if (a.releasedBy) {
+      body.append(make("p", "why-approver", "Released early from Wait, then act"));
+    } else if (x.approved_by_level) {
       body.append(make("p", "why-approver", AUTOMATIC_APPROVAL_LABELS[x.approved_by_level] || x.approved_by_level));
     }
     const summaryText = a.status === "held" ? whyAskedSentence(a) : recentProvenanceSentence(a);
     body.append(make("p", "why-summary", summaryText));
 
     const dl = make("dl", "trust-kv-list");
-    const addKv = (k, v) => {
-      dl.append(make("dt", "", k), make("dd", "", v || "—"));
+    const addKv = (k, v, title = "") => {
+      const dd = make("dd", "", v || "—");
+      if (title) dd.title = title;
+      dl.append(make("dt", "", k), dd);
     };
     addKv("Route", `${facts.senderName || a.spec?.caller?.actor} → ${facts.recipientName || a.spec?.payload?.to || ""}`);
     addKv("Kind", facts.kind || a.spec?.payload?.kind || "");
-    addKv("Pattern", a.spec?.patternKey || "—");
+    addKv("Pattern", formatPatternLabel(a.spec?.patternKey, a.spec?.patternFields), a.spec?.patternKey || "");
     addKv("Recorded", fmtIso(new Date(a.createdAt).toISOString()));
     body.append(dl);
 
@@ -2633,7 +2697,13 @@ function renderSidePanel() {
       body.append(shaBox);
     } else if (x.can_say_should_have_asked) {
       shaBox.append(
-        make("p", "trust-subtle", "Did this message run automatically when you expected to approve it first?")
+        make(
+          "p",
+          "trust-subtle",
+          a.releasedBy
+            ? "Want future messages from this agent to require approval instead of queuing?"
+            : "Did this message run automatically when you expected to approve it first?"
+        )
       );
       const shaBtn = makeButton("danger", "Should have asked me", async () => {
         shaBtn.disabled = true;

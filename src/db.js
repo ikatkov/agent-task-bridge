@@ -930,6 +930,7 @@ export async function listAdminMessages(db, { limit = 80 } = {}) {
               k.kind, k.status, k.attempts, k.max_attempts,
               k.lease_until, k.not_before, k.created_at, k.updated_at,
               k.trust_action_id, k.trust_approved_by,
+              k.nudge_status, k.nudge_at,
               length(k.payload) AS payload_bytes,
               length(k.result) AS result_bytes,
               substr(k.payload, 1, ?1) AS payload_preview,
@@ -978,6 +979,8 @@ export async function listAdminMessages(db, { limit = 80 } = {}) {
       updated_at: iso(r.updated_at),
       trust_action_id: r.trust_action_id ?? null,
       trust_approved_by: r.trust_approved_by ?? null,
+      nudge_status: r.nudge_status ?? null,
+      nudge_at: r.nudge_at ?? null,
       payload_bytes: r.payload_bytes || 0,
       result_bytes: r.result_bytes || 0,
       payload_truncated: payloadTruncated,
@@ -995,6 +998,8 @@ export async function getAdminTask(db, taskId) {
     ...formatTask(row),
     trust_action_id: row.trust_action_id ?? null,
     trust_approved_by: row.trust_approved_by ?? null,
+    nudge_status: row.nudge_status ?? null,
+    nudge_at: row.nudge_at ?? null,
   };
 }
 

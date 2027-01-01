@@ -179,6 +179,7 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
         if (!res.duplicate) {
           this.ctx.waitUntil(
             maybeSendTaskNudge(this.env, this.env.DB, {
+              taskId: t.id,
               recipientId: recipient.id,
               senderName: t.sender,
               kind: t.kind,
