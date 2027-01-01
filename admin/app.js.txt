@@ -682,8 +682,6 @@ function syncMobileConnectPane() {
 }
 
 function syncMobileDock() {
-  const titleEl = el("mobile-view-title");
-  if (titleEl) titleEl.textContent = TAB_TITLES[activeTab] || "Agent Task Bridge";
   const curEl = el("mobile-nav-current");
   if (curEl) curEl.textContent = TAB_TITLES[activeTab] || "Menu";
 
@@ -728,9 +726,10 @@ function syncMobileDock() {
     const showUrgent = revTotal > 0 && activeTab !== "review";
     urgentPill.hidden = !showUrgent;
     if (showUrgent) {
-      urgentLabel.textContent = revCounts.held > 0
-        ? `${revCounts.held} to review`
-        : `${revCounts.promotions_ready} ready`;
+      urgentLabel.textContent = String(revTotal);
+      urgentPill.title = revCounts.held > 0
+        ? `${revCounts.held} waiting for review`
+        : `${revCounts.promotions_ready} ready to graduate`;
     }
   }
 }
@@ -1212,8 +1211,7 @@ function renderInvites(invites) {
     const expires = make("span", "", `expires ${fmtTime(inv.expires_at)}`);
     const tb = formatTrustBadge(inv.trust_mode, inv.ceiling_rung);
     meta.append(badge("Invited", "pending"), badge(formatScope(inv.scope, inv.target_name)));
-    if (tb.text !== "Direct") meta.append(badge(tb.text, tb.cls));
-    if (inv.allow_local_ingress) meta.append(badge("Local swarm", "swarm"));
+    if (inv.scope !== "receive" && tb.text !== "Direct") meta.append(badge(tb.text, tb.cls));
     meta.append(expires);
     info.append(make("strong", "row-title", `Invite ${inv.id.slice(0, 8)}`), meta);
 
@@ -1273,17 +1271,11 @@ function makeEditPanel(agent) {
   }
   trustSel.value = trustPresetValue(agent);
   trustLbl.append(trustSel);
-
-  const localLbl = make("label", "check-row edit-check");
-  const localChk = document.createElement("input");
-  localChk.type = "checkbox";
-  localChk.checked = Boolean(agent.allow_local_ingress);
-  localLbl.append(localChk, make("span", "", "Allow messaging local swarm (gated by trust)"));
-  localLbl.hidden = agent.enrollment === "register" || scopeSel.value === "receive";
+  trustLbl.hidden = scopeSel.value === "receive";
 
   scopeSel.onchange = () => {
     targetLbl.hidden = scopeSel.value !== "send";
-    localLbl.hidden = agent.enrollment === "register" || scopeSel.value === "receive";
+    trustLbl.hidden = scopeSel.value === "receive";
   };
 
   const saveBtn = makeButton("", "Save", async () => {
@@ -1294,13 +1286,9 @@ function makeEditPanel(agent) {
       return;
     }
     const { trust_mode, ceiling_rung } = parseTrustPreset(trustSel.value);
-    const allow_local_ingress = agent.enrollment === "register" ? false : Boolean(localChk.checked);
     const warnings = [];
     if (nextScope === "exchange" && agent.scope !== "exchange") {
       warnings.push("This widens permissions to Bi-directional (can both send and receive tasks).");
-    }
-    if (allow_local_ingress && !agent.allow_local_ingress) {
-      warnings.push("This allows the external agent to address local swarm sessions under its trust policy.");
     }
     if (nextScope === "send" && agent.open_inbox > 0) {
       warnings.push(`${agent.open_inbox} open inbox task(s) addressed to ${agent.name} will be failed.`);
@@ -1308,8 +1296,9 @@ function makeEditPanel(agent) {
     if ((nextScope === "receive" || nextScope === "send") && agent.open_sent > 0) {
       warnings.push(`Pending outbound tasks sent by ${agent.name} outside the new scope will be cancelled.`);
     }
+    const summaryTrust = nextScope === "receive" ? "" : `, ${formatTrustBadge(trust_mode, ceiling_rung).text}`;
     const confirmMsg =
-      `Update '${agent.name}' (${SCOPE_LABELS[nextScope]}, ${formatTrustBadge(trust_mode, ceiling_rung).text})?` +
+      `Update '${agent.name}' (${SCOPE_LABELS[nextScope]}${summaryTrust})?` +
       (warnings.length ? "\n\n" + warnings.join("\n") : "");
     if (!confirm(confirmMsg)) return;
 
@@ -1321,7 +1310,6 @@ function makeEditPanel(agent) {
         target_agent_id: nextTarget,
         trust_mode,
         ceiling_rung,
-        allow_local_ingress,
       });
       editingAgentId = null;
       setNotice(`Updated access and trust policy for ${agent.name}.`);
@@ -1338,7 +1326,7 @@ function makeEditPanel(agent) {
 
   const actions = make("div", "actions");
   actions.append(saveBtn, cancelBtn);
-  panel.append(scopeLbl, targetLbl, trustLbl, localLbl, actions);
+  panel.append(scopeLbl, targetLbl, trustLbl, actions);
   return panel;
 }
 
@@ -1409,8 +1397,7 @@ function buildAgentRow(agent, { allowActions = true } = {}) {
   const meta = make("div", "meta");
   const tb = formatTrustBadge(agent.trust_mode, agent.ceiling_rung);
   meta.append(badge(formatScope(agent.scope, agent.target_name)), badge(agent.enrollment));
-  if (tb.text !== "Direct") meta.append(badge(tb.text, tb.cls));
-  if (agent.allow_local_ingress) meta.append(badge("Local swarm", "swarm"));
+  if (agent.scope !== "receive" && tb.text !== "Direct") meta.append(badge(tb.text, tb.cls));
   if (agent.target_orphaned) meta.append(badge("Orphaned target", "warn"));
   if (agent.state === "revoked" && agent.revoked_at) {
     const rev = make("span", "", `revoked ${fmtAgo(agent.revoked_at)}`);
@@ -1578,10 +1565,9 @@ function renderReviewQueue() {
         badge(
           isWait ? `Wait, Then Act · ${fmtCountdown(a.eligibleAfter)}` : RUNG_LABELS[a.supervisionRung] || a.supervisionRung,
           "pending"
-        )
+        ),
+        make("span", "audit-time", fmtIso(new Date(a.createdAt).toISOString()))
       );
-      if (facts.targetZone === "local_swarm") head.append(badge("Local swarm", "swarm"));
-      head.append(make("span", "audit-time", fmtIso(new Date(a.createdAt).toISOString())));
 
       const prose = extractProse(payloadSpec.payload, PAYLOAD_KEYS);
       const bodyWrap = make("div", "review-body");
@@ -2023,7 +2009,7 @@ el("invite-scope").onchange = () => {
   const isSend = scope === "send";
   el("invite-target-wrap").hidden = !isSend;
   el("invite-target").required = isSend;
-  el("invite-local-wrap").hidden = scope === "receive";
+  el("invite-trust-wrap").hidden = scope === "receive";
 };
 
 el("mint-scope").onchange = () => {
@@ -2031,7 +2017,7 @@ el("mint-scope").onchange = () => {
   const isSend = scope === "send";
   el("mint-target-wrap").hidden = !isSend;
   el("mint-target").required = isSend;
-  el("mint-local-wrap").hidden = scope === "receive";
+  el("mint-trust-wrap").hidden = scope === "receive";
 };
 
 el("filter-status").onchange = () => {
@@ -2049,7 +2035,6 @@ el("invite-form").onsubmit = async (event) => {
     return;
   }
   const { trust_mode, ceiling_rung } = parseTrustPreset(el("invite-trust").value);
-  const allow_local_ingress = scope === "receive" ? false : Boolean(el("invite-local").checked);
   el("invite-btn").disabled = true;
   hideInvite();
   setNotice("");
@@ -2059,7 +2044,6 @@ el("invite-form").onsubmit = async (event) => {
       target_agent_id: target,
       trust_mode,
       ceiling_rung,
-      allow_local_ingress,
     });
     el("invite-expires").textContent = `Private link ready · expires ${fmtTime(issuedInvite.expires_at)}`;
     el("issued-invite").hidden = false;
@@ -2082,7 +2066,6 @@ el("mint-form").onsubmit = async (event) => {
   }
   const ttlRaw = el("mint-ttl").value.trim();
   const { trust_mode, ceiling_rung } = parseTrustPreset(el("mint-trust").value);
-  const allow_local_ingress = scope === "receive" ? false : Boolean(el("mint-local").checked);
   const body = {
     name: el("mint-name").value.trim(),
     description: el("mint-desc").value.trim(),
@@ -2091,7 +2074,6 @@ el("mint-form").onsubmit = async (event) => {
     ttl_days: ttlRaw ? Number(ttlRaw) : null,
     trust_mode,
     ceiling_rung,
-    allow_local_ingress,
   };
   el("mint-btn").disabled = true;
   hideMint();
