@@ -80,7 +80,7 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
                 return self._send(403, {"code": "self_revocation_only"})
             with STATE.lock:
                 STATE.agents.pop(token, None)
-            return self._send(204)
+            return self._send(200, {"revoked": True, "name": agent["name"], "state": "revoked"})
 
         if self.path == "/mcp":
             method = body.get("method")

@@ -207,7 +207,8 @@ def post(url, route, token, body, expected):
         )
         response = conn.getresponse()
         limit = 4096 if route in ("register", "unregister") else 32 * 1024 * 1024
-        if response.status != expected:
+        expected_statuses = expected if isinstance(expected, tuple) else (expected,)
+        if response.status not in expected_statuses:
             err_code = None
             try:
                 err_body = json.loads(response.read(4096) or b"{}")
@@ -216,12 +217,12 @@ def post(url, route, token, body, expected):
             except ValueError:
                 pass
             raise ResponseError(route, response.status, err_code)
-        if expected == 204:
+        if response.status == 204:
             return
         data = response.read(limit + 1)
         if len(data) > limit:
             raise ClientError("Bridge response too large.")
-        return json.loads(data)
+        return json.loads(data) if data else None
     finally:
         conn.close()
 
@@ -338,7 +339,7 @@ def credentials(folder, filename, pending, key, url, label, description=""):
 
 def revoke(record):
     try:
-        post(record["endpoint"], "unregister", record["token"], {"name": record["name"]}, 204)
+        post(record["endpoint"], "unregister", record["token"], {"name": record["name"]}, (200, 204))
         return "revoked"
     except ResponseError as error:
         if error.status != 401:

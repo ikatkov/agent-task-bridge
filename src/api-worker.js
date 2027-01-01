@@ -61,6 +61,7 @@ function buildEndpoints(env, requestUrl) {
     mcp: `${base}/mcp`,
     api_base: `${base}/api`,
     status: `${base}/pair/status`,
+    set_notify_email: `${base}/api/set_notify_email`,
     unregister: `${base}/unregister`,
   };
 }
@@ -210,7 +211,7 @@ const TOOL_SCHEMAS = [
   ],
   [
     "unregister_self",
-    "Permanently revoke your own credential on this bridge. Requires passing your exact agent name as confirmation. Only call when your user explicitly asks you to unregister.",
+    "Permanently revoke your own credential on this bridge. Call this BEFORE deleting your local token; deleting locally alone leaves you registered. Requires passing your exact agent name as confirmation. Only call when your user explicitly asks you to unregister.",
     { name: { ...S, description: "your exact agent name as confirmation" } },
     ["name"],
     false,
@@ -533,7 +534,7 @@ async function runTool(db, caller, toolName, args, config, ipKey, trustGate, env
           // Best-effort cleanup of held actions after D1 revocation.
         }
       }
-      return { revoked: true, name: caller.name };
+      return { revoked: true, name: caller.name, state: "revoked" };
     }
 
     default:
@@ -844,11 +845,10 @@ async function handleFetch(request, env, ctx) {
       label: caller.name,
       ip: ipNorm,
     });
-    if (revoked) {
-      const trustGate = getTrustGate(ctx);
-      if (trustGate) ctx.waitUntil(trustGate.onAgentRevoked(caller.id, caller.name));
-    }
-    return new Response(null, { status: revoked ? 204 : 401, headers: PRIVACY_HEADERS });
+    if (!revoked) return unauthorized();
+    const trustGate = getTrustGate(ctx);
+    if (trustGate) ctx.waitUntil(trustGate.onAgentRevoked(caller.id, caller.name));
+    return json({ revoked: true, name: caller.name, state: "revoked" }, 200);
   }
 
   ctx.waitUntil(touchLastSeen(env.DB, caller));

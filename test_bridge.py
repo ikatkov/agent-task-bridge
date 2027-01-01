@@ -525,6 +525,7 @@ def test_core_lifecycle_and_security():
             )
             assert st == 201 and claimed_email["notify_email"] == "temp.agent@example.com", claimed_email
             assert claimed_email["endpoints"]["unregister"].endswith("/unregister"), claimed_email
+            assert claimed_email["endpoints"]["set_notify_email"].endswith("/api/set_notify_email"), claimed_email
             reused_tok = claimed_email["token"]
             st, _, act_email = h.api_post("/pair/status", {}, token=reused_tok)
             assert st == 200 and act_email["notify_email"] == "temp.agent@example.com", act_email
@@ -558,8 +559,12 @@ def test_core_lifecycle_and_security():
             bad_unreg, is_err = h.mcp_call(reused_tok, "unregister_self", name="wrong")
             assert is_err and bad_unreg["code"] == "self_revocation_only", bad_unreg
             ok_unreg, is_err = h.mcp_call(reused_tok, "unregister_self", name="temp_name")
-            assert not is_err and ok_unreg == {"revoked": True, "name": "temp_name"}, ok_unreg
+            assert not is_err and ok_unreg == {"revoked": True, "name": "temp_name", "state": "revoked"}, ok_unreg
             assert h.api_post("/mcp", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, token=reused_tok)[0] == 401
+            # Also verify REST POST /unregister returns verified JSON confirmation (200).
+            rest_agent = h.mint("rest_unreg", "REST unregister test", scope="receive")
+            st, _, rest_unreg_res = h.api_post("/unregister", {"name": "rest_unreg"}, token=rest_agent["token"])
+            assert st == 200 and rest_unreg_res == {"revoked": True, "name": "rest_unreg", "state": "revoked"}, (st, rest_unreg_res)
             st, _, after_rev = h.admin_get("/api/state")
             rev_row = next(a for a in after_rev["agents"] if a["name"] == "temp_name")
             assert rev_row["state"] == "revoked" and rev_row["notify_email"] is None, rev_row
