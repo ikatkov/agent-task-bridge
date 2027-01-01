@@ -253,18 +253,65 @@
 
     <!-- TAB 4: AUDIT LOG -->
     <section id="view-audit" class="audit-view" role="tabpanel" aria-labelledby="tab-audit" hidden>
-      <div class="audit-inner">
-        <div class="roster-head">
-          <div>
-            <h2>Audit Log</h2>
-            <p class="hint">Append-only record of admin mutations, agent enrollment, scope changes, trust-level transitions, revocations, and maintenance sweeps (180-day retention). Secrets and message payloads are never recorded.</p>
-          </div>
-          <button id="audit-refresh" type="button" class="secondary">Reload</button>
+      <div class="audit-history">
+        <div class="audit-title">
+          <h2>Audit log</h2>
+          <span id="audit-count" role="status">Loading events…</span>
+          <button id="audit-zone" type="button" class="secondary" title="Switch between local time and UTC">Local time</button>
+          <button id="audit-refresh" type="button" class="secondary" title="Reload the latest 100 events">Reload</button>
         </div>
-        <div id="audit-list"></div>
+        <div class="audit-tools">
+          <label>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+            <input id="audit-search" aria-label="Search loaded events" type="search" placeholder="Search loaded events, actors, targets or IDs">
+          </label>
+          <select id="audit-category" aria-label="Event category">
+            <option value="">All events</option>
+            <option value="agent">Agents</option>
+            <option value="trust">Trust</option>
+            <option value="task">Tasks</option>
+            <option value="invite">Invites</option>
+            <option value="maintenance">Maintenance</option>
+            <option value="nudge">Notifications</option>
+          </select>
+          <select id="audit-actor" aria-label="Actor type">
+            <option value="">All actors</option>
+            <option value="admin">Admin</option>
+            <option value="agent">Agent</option>
+            <option value="system">System</option>
+            <option value="invite">Invite</option>
+          </select>
+          <button id="audit-clear" type="button" class="quiet" hidden>Clear filters</button>
+        </div>
+        <div class="audit-layout">
+          <div class="audit-sheet">
+            <table aria-label="Event history">
+              <thead><tr><th>Time ↓</th><th>Event</th><th>Actor</th><th>Target</th><th>Details</th><th></th></tr></thead>
+              <tbody id="audit-list"></tbody>
+            </table>
+            <p id="audit-empty" class="empty" hidden></p>
+          </div>
+          <dialog id="audit-panel" aria-labelledby="audit-action">
+            <div class="audit-pad">
+              <div class="audit-caption">
+                <span id="audit-number"></span>
+                <button type="button" id="audit-close" class="quiet" aria-label="Close event details">✕</button>
+              </div>
+              <h3 id="audit-action"></h3>
+              <p id="audit-stamp"></p>
+              <div id="audit-change"></div>
+            </div>
+            <dl id="audit-fields" class="audit-pad"></dl>
+            <details class="audit-pad" id="audit-raw">
+              <summary>Raw event JSON</summary>
+              <pre id="audit-json"></pre>
+            </details>
+          </dialog>
+        </div>
         <div class="audit-more">
           <button id="audit-load-more" type="button" class="secondary" hidden>Load older events</button>
         </div>
+        <p class="audit-note">Append-only history · Up to 180 days · Secrets and message payloads are never recorded.</p>
       </div>
     </section>
   </main>

@@ -925,6 +925,7 @@ function syncMobileDock() {
 }
 
 function switchTab(tab) {
+  if (tab !== "audit") closeAuditPanel();
   activeTab = tab;
   setMobileMenu(false);
   const views = [
@@ -2827,54 +2828,260 @@ function renderSidePanel() {
 
 /* ---------- Audit Log ---------- */
 
-function renderAuditLog() {
-  const box = el("audit-list");
-  if (!auditEvents.length) {
-    box.replaceChildren(make("p", "empty", "No audit events recorded yet."));
-    el("audit-load-more").hidden = true;
-    return;
-  }
-  const ul = make("ul", "audit-list");
-  for (const ev of auditEvents) {
-    const li = make("li", "audit-row");
-    const head = make("div", "audit-head");
-    head.append(
-      make("span", "audit-event", ev.event),
-      badge(ev.actor_type),
-      ev.actor_label ? make("span", "", ev.actor_label) : make("span", "", ""),
-      make("span", "audit-time", fmtTime(ev.at))
-    );
-    const meta = make("div", "audit-meta");
-    if (ev.subject_type) {
-      const label = ev.subject_label || (ev.subject_id ? ev.subject_id.slice(0, 8) : "");
-      meta.append(make("span", "audit-kv", `${ev.subject_type}: ${label}`));
-    }
-    if (ev.ip) meta.append(make("span", "audit-kv", `ip=${ev.ip}`));
-    if (ev.detail && typeof ev.detail === "object") {
-      for (const [k, v] of Object.entries(ev.detail)) {
-        if (v !== null && v !== undefined) {
-          meta.append(make("span", "audit-kv", `${k}=${String(v)}`));
-        }
-      }
-    }
-    li.append(head);
-    if (meta.childNodes.length) li.append(meta);
-    ul.append(li);
-  }
-  box.replaceChildren(ul);
-  el("audit-load-more").hidden = auditNextBefore === null;
+const AUDIT_ICONS = {
+  trust: "M12 22Q3 18 3 10V5L12 2L21 5V10Q21 18 12 22ZM8 11l3 3 5-5",
+  nudge: "M12 3 1.6 21h20.8ZM12 10v4m0 3v.2",
+  task: "M9 12l2 2 5-5 M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0",
+  scope: "M3 6h4m4 0h10M3 17h10m4 0h4M11 6a2 2 0 1 1-4 0 2 2 0 1 1 4 0M17 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0",
+  token: "M13 12a6 6 0 1 1 2 2l-7 7H3v-5l7-7 M17 7v.1",
+  agent: "M11 20H3v-2a6 5 0 0 1 10-4M13 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M15 17l2 2 5-6",
+  revoked: "M11 20H3v-2a6 5 0 0 1 10-4M13 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0M16 14l6 6m0-6-6 6",
+  sweep: "M3 11a9 9 0 1 1 2 7M3 5v6h6m3-4v5l4 2",
+  invite: "M2 5h20v14H2ZM2 6l10 7L22 6",
+  reject: "M9 9l6 6m0-6-6 6M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0",
+  arrow: "M9 6l6 6-6 6",
+};
+
+const AUDIT_NAMES = {
+  "agent.activated": "Agent activated",
+  "agent.minted": "Agent created",
+  "agent.scope_changed": "Scope changed",
+  "agent.token_rotated": "Token rotated",
+  "agent.email_updated": "Email updated",
+  "agent.unregistered": "Agent unregistered",
+  "agent.revoked": "Agent revoked",
+  "agent.expired_revoked": "Expired agent revoked",
+  "agent.emergency_revoked": "Emergency revocation",
+  "agent.pending_cancelled": "Enrollment cancelled",
+  "invite.emergency_cancelled_all": "All invites cancelled",
+  "invite.created": "Invite created",
+  "invite.claimed": "Invite claimed",
+  "invite.cancelled": "Invite cancelled",
+  "nudge.sent": "Notification sent",
+  "nudge.failed": "Notification failed",
+  "task.approved": "Task approved",
+  "task.auto_released": "Task auto-released",
+  "task.released_now": "Task released early",
+  "task.rejected": "Task rejected",
+  "task.stopped": "Task stopped",
+  "task.cancelled": "Task cancelled",
+  "task.review_expired": "Review expired",
+  "trust.level_changed": "Trust level changed",
+  "trust.demoted": "Trust demoted",
+  "trust.graduated": "Trust promoted",
+  "trust.stepped_down": "Trust stepped down",
+  "trust.should_have_asked": "Approval disputed",
+  "trust.blocked": "Trust blocked",
+  "trust.unblocked": "Trust unblocked",
+  "sweep.tasks": "Task cleanup",
+  "sweep.invites_expired": "Invites expired",
+  "sweep.pending_agents_expired": "Enrollments expired",
+  "audit.pruned": "Audit history pruned",
+};
+
+function auditIcon(key) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", AUDIT_ICONS[key] || AUDIT_ICONS.sweep);
+  svg.append(path);
+  return svg;
 }
 
-async function refreshAudit(append = false) {
+function auditSummary(ev) {
+  const d = ev.detail && typeof ev.detail === "object" ? ev.detail : {};
+  const level = (id) => TRUST_LEVELS.find((l) => l.id === id)?.name || id;
+  const scope = (id) => ({ receive: "Reply only", send: "Ask only", exchange: "Two-way" })[id] || id;
+  const transitions = [];
+  if (d.to_level && d.from_level !== d.to_level) {
+    transitions.push(d.from_level ? level(d.from_level) + " → " + level(d.to_level) : level(d.to_level));
+  }
+  if (d.to_window_seconds && d.from_window_seconds && d.from_window_seconds !== d.to_window_seconds) {
+    transitions.push(fmtShortWindow(d.from_window_seconds) + " → " + fmtShortWindow(d.to_window_seconds));
+  }
+  if (d.from_scope && d.to_scope && d.from_scope !== d.to_scope) {
+    transitions.push(scope(d.from_scope) + " → " + scope(d.to_scope));
+  }
+  if ("from_alias" in d && d.from_alias !== d.to_alias) {
+    transitions.push((d.from_alias || "No alias") + " → " + (d.to_alias || "No alias"));
+  }
+  if ("from_target" in d && d.from_target !== d.to_target) transitions.push("Target changed");
+  if (d.tasks_failed) transitions.push(d.tasks_failed + (d.tasks_failed === 1 ? " task failed" : " tasks failed"));
+  if (d.tasks_cancelled) transitions.push(d.tasks_cancelled + (d.tasks_cancelled === 1 ? " task cancelled" : " tasks cancelled"));
+  if (transitions.length) return transitions.join(" · ");
+  if (ev.event === "sweep.tasks") {
+    return [d.dead_lease_failed && d.dead_lease_failed + " failed", d.pending_expired && d.pending_expired + " expired",
+      d.pruned && d.pruned + " pruned"].filter(Boolean).join(" · ");
+  }
+  if (ev.event === "agent.email_updated") return d.has_email ? "Email set" : "Email removed";
+  if (d.cred_epoch != null) return "Credential version " + d.cred_epoch;
+  if (d.count != null) return String(d.count) + " affected";
+  if (ev.event.startsWith("nudge.") && d.sender) return "For task from " + d.sender;
+  if (d.scope || d.to_scope) return [scope(d.scope || d.to_scope), level(d.trust_level || d.to_trust_level)].filter(Boolean).join(" · ");
+  return d.reason || d.error || d.kind || d.state || d.status || "—";
+}
+
+function describeAuditEvent(ev) {
+  const d = ev.detail || {};
+  const group = ev.event.split(".")[0];
+  const category = group === "sweep" || group === "audit" ? "maintenance" : group;
+  const systems = { cron: "Scheduler", notify: "Notifications", trust_gate: "Trust gate" };
+  const actor = (ev.actor_type === "system" && systems[ev.actor_label]) || ev.actor_label || ev.actor_id || ev.actor_type;
+  const route = ev.subject_type === "task" && d.sender && d.recipient && d.sender + " → " + d.recipient;
+  const collection = {
+    "sweep.tasks": "Tasks", "sweep.invites_expired": "Invites", "sweep.pending_agents_expired": "Pending agents",
+    "audit.pruned": "Audit log", "invite.emergency_cancelled_all": "Invites",
+  }[ev.event];
+  const target = ev.subject_label || route || d.alias || collection ||
+    (ev.subject_id ? ev.subject_type + " " + ev.subject_id.slice(0, 8) : "—");
+  const name = ev.event === "trust.level_changed" && d.from_level && d.from_level === d.to_level
+    ? "Trust window changed"
+    : AUDIT_NAMES[ev.event] || ev.event;
+  const summary = auditSummary(ev);
+  const search = [name, actor, target, summary, JSON.stringify(ev)].join(" ").toLowerCase();
+  return { ev, name, actor, target, summary, category, search };
+}
+
+const auditPanel = el("audit-panel");
+const auditNarrow = matchMedia("(max-width: 1000px)");
+let auditSelected = null;
+let auditUtc = false;
+let auditLoading = false;
+let auditPaged = false;
+
+function closeAuditPanel() {
+  if (!auditSelected) return;
+  auditSelected.classList.remove("selected");
+  auditSelected.querySelector("button").setAttribute("aria-expanded", "false");
+  auditSelected = null;
+  auditPanel.close();
+}
+
+function inspectAuditEvent(item, row, stamp) {
+  if (auditSelected === row) return closeAuditPanel();
+  const { ev, name, actor, target, summary } = item;
+  const d = ev.detail || {};
+  closeAuditPanel();
+  auditSelected = row;
+  row.classList.add("selected");
+  const button = row.querySelector("button");
+  button.setAttribute("aria-expanded", "true");
+  button.focus({ preventScroll: true });
+  el("audit-number").textContent = "Event #" + ev.id;
+  el("audit-action").textContent = name;
+  el("audit-stamp").textContent = stamp;
+  el("audit-change").replaceChildren(make("small", "", target), summary);
+  el("audit-change").hidden = summary === "—";
+  const fields = el("audit-fields");
+  fields.replaceChildren();
+  function field(label, value, extra) {
+    if (value == null || value === "") return;
+    const dd = make("dd", "", String(value));
+    if (extra) dd.append(make("small", "", extra));
+    fields.append(make("dt", "", label), dd);
+  }
+  field("Actor", ev.actor_label || actor, [ev.actor_type, ev.actor_id].filter(Boolean).join(" · "));
+  if (ev.subject_type) field("Target", ev.subject_label || d.alias || ev.subject_type, ev.subject_id);
+  field("IP address", ev.ip);
+  field("Event key", ev.event);
+  field("Source", TRUST_SOURCES[d.source] || d.source);
+  field("Reason", d.reason);
+  field("Sender", d.sender);
+  field("Recipient", d.recipient);
+  field("Kind", d.kind);
+  field("Error", d.error);
+  field("Task ID", d.task_id);
+  el("audit-raw").open = false;
+  el("audit-json").textContent = JSON.stringify(ev, null, 2);
+  if (auditNarrow.matches) auditPanel.showModal();
+  else {
+    auditPanel.show();
+    button.focus({ preventScroll: true });
+  }
+  auditPanel.scrollTop = 0;
+}
+
+function renderAuditLog() {
+  closeAuditPanel();
+  const query = el("audit-search").value.trim().toLowerCase();
+  const category = el("audit-category").value;
+  const actor = el("audit-actor").value;
+  const filtered = query || category || actor;
+  const matches = auditEvents.filter((item) =>
+    (!category || item.category === category) && (!actor || item.ev.actor_type === actor) && item.search.includes(query)
+  );
+  el("audit-clear").hidden = !filtered;
+  el("audit-count").textContent = (filtered ? matches.length + " of " : "") + auditEvents.length + " loaded";
+  el("audit-load-more").hidden = auditNextBefore === null;
+  el("audit-empty").hidden = matches.length > 0;
+  el("audit-empty").textContent = !auditEvents.length ? "No audit events recorded yet." : "No matches in loaded events.";
+  const timeZone = auditUtc ? "UTC" : undefined;
+  const day = new Intl.DateTimeFormat("en-US", { dateStyle: "long", timeZone });
+  const time = new Intl.DateTimeFormat("en-GB", { timeStyle: "medium", timeZone });
+  const rows = document.createDocumentFragment();
+  let lastDay;
+  for (const item of matches) {
+    const { ev, name, target, summary } = item;
+    const date = day.format(ev.at * 1000);
+    const clock = time.format(ev.at * 1000);
+    if (date !== lastDay) {
+      const heading = make("tr", "audit-day");
+      const cell = make("th", "", date);
+      cell.colSpan = 6;
+      heading.append(cell);
+      rows.append(heading);
+      lastDay = date;
+    }
+    const row = make("tr");
+    const stamp = date + " · " + clock + (auditUtc ? " UTC" : " local time");
+    const action = make("td");
+    const glyph = {
+      "agent.scope_changed": "scope", "agent.token_rotated": "token", "agent.revoked": "revoked",
+      "agent.emergency_revoked": "revoked", "task.rejected": "reject", "nudge.sent": "invite",
+    }[ev.event] || item.category;
+    const button = make("button", "audit-action " + glyph);
+    button.type = "button";
+    button.setAttribute("aria-expanded", "false");
+    button.setAttribute("aria-controls", "audit-panel");
+    button.append(auditIcon(glyph), make("span", "", name));
+    action.append(button);
+    const end = make("td");
+    end.append(auditIcon("arrow"));
+    row.append(make("td", "", clock), action, make("td", "", item.actor), make("td", "", target), make("td", "", summary), end);
+    for (const cell of row.children) cell.title = cell.textContent;
+    row.onclick = () => inspectAuditEvent(item, row, stamp);
+    rows.append(row);
+  }
+  el("audit-list").replaceChildren(rows);
+}
+
+// Don't replace an investigation with page one on the 10-second dashboard poll.
+function auditInUse() {
+  return auditPaged || auditSelected || el("view-audit").scrollTop > 0 || el("audit-list").contains(document.activeElement);
+}
+
+async function refreshAudit(append = false, background = false) {
+  if (auditLoading || (background && auditInUse())) return;
+  auditLoading = true;
+  el("audit-refresh").disabled = el("audit-load-more").disabled = true;
   try {
     const qs = append && auditNextBefore ? `?before=${auditNextBefore}&limit=100` : "?limit=100";
     const data = await apiGet("/api/audit" + qs);
-    auditEvents = append ? [...auditEvents, ...(data.events || [])] : (data.events || []);
+    if (background && auditLoaded && (auditInUse() || data.events[0]?.id === auditEvents[0]?.ev.id)) return;
+    const page = data.events.map(describeAuditEvent);
+    auditEvents = append ? auditEvents.concat(page) : page;
     auditNextBefore = data.next_before ?? null;
     auditLoaded = true;
+    auditPaged = append;
     renderAuditLog();
   } catch (e) {
+    if (!auditLoaded) el("audit-count").textContent = "Load failed";
     setNotice("Could not load audit log: " + e.message, true);
+  } finally {
+    auditLoading = false;
+    el("audit-refresh").disabled = el("audit-load-more").disabled = false;
   }
 }
 
@@ -2964,7 +3171,7 @@ async function refreshMessages() {
   renderMessagesView(currentTasks);
 }
 
-async function refresh() {
+async function refresh(background = false) {
   let stateOk = false;
   try {
     await refreshState();
@@ -2992,7 +3199,7 @@ async function refresh() {
     await refreshReview();
   }
   if (activeTab === "audit") {
-    await refreshAudit(false);
+    await refreshAudit(false, background);
   }
 
   if (stateOk) {
@@ -3044,6 +3251,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     if (sidePanelState) closeSidePanel();
     else if (mobileMenuOpen) setMobileMenu(false);
+    else if (auditSelected) closeAuditPanel();
   }
 });
 el("toggle-invite-card").onclick = () => {
@@ -3055,6 +3263,23 @@ el("toggle-mint-card").onclick = () => {
   syncMobileConnectPane();
 };
 el("review-refresh").onclick = () => refreshReview();
+for (const id of ["audit-search", "audit-category", "audit-actor"]) el(id).oninput = renderAuditLog;
+el("audit-clear").onclick = () => {
+  el("audit-search").value = el("audit-category").value = el("audit-actor").value = "";
+  renderAuditLog();
+  el("audit-search").focus();
+};
+el("audit-zone").onclick = () => {
+  auditUtc = !auditUtc;
+  el("audit-zone").textContent = auditUtc ? "UTC" : "Local time";
+  renderAuditLog();
+};
+el("audit-close").onclick = closeAuditPanel;
+auditNarrow.addEventListener("change", closeAuditPanel);
+auditPanel.oncancel = closeAuditPanel;
+auditPanel.onclick = (e) => {
+  if (e.target === auditPanel && e.clientX < auditPanel.getBoundingClientRect().left) closeAuditPanel();
+};
 el("audit-refresh").onclick = () => refreshAudit(false);
 el("audit-load-more").onclick = () => refreshAudit(true);
 el("hide-rotated").onclick = () => {
@@ -3251,12 +3476,12 @@ el("hide-mint").onclick = () => {
   if (mobileConnectCard === "mint") mobileConnectCard = null;
   syncMobileConnectPane();
 };
-el("refresh").onclick = refresh;
+el("refresh").onclick = () => refresh();
 
 syncInviteTrustPicker();
 syncMintTrustPicker();
 switchTab(activeTab);
-refresh();
+refresh(true);
 setInterval(() => {
-  if (document.visibilityState === "visible" && !editingAgentId && !sidePanelState?.draft) refresh();
+  if (document.visibilityState === "visible" && !editingAgentId && !sidePanelState?.draft) refresh(true);
 }, 10000);
