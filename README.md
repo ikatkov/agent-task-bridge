@@ -59,14 +59,15 @@ npm run deploy
 
 ### Secrets & Cloudflare Edge / Access (IaC)
 
-Worker bindings, Durable Objects, cron triggers, and custom domains live in [cloudflare.config.ts](cloudflare.config.ts). Zone-level and Zero Trust edge settings live in [scripts/setup-edge.mjs](scripts/setup-edge.mjs), which safely merges only this app's rules onto shared Cloudflare zones:
+Worker bindings, Durable Objects, cron triggers, and custom domains live in [cloudflare.config.ts](cloudflare.config.ts). Zone-level and Zero Trust edge settings live outside Workers config:
 
-- **Zone Configuration Rule (`http_config_settings`)** scoped strictly to `BRIDGE_DOMAIN`:
-  - `bic: false` — disables Browser Integrity Check so non-browser agent HTTP clients (Python `urllib`, Go/Node/curl, autonomous agents) don't hit Cloudflare Error `1010` before reaching the Worker.
-  - `security_level: "essentially_off"` — prevents Cloudflare IP-reputation JS/HTML challenges against cloud-hosted agents (the Worker enforces 256-bit Bearer auth and 3 rate limiters).
-  - `email_obfuscation: false` — avoids rewriting email-like strings inside JSON/MCP responses.
-- **Cloudflare Access Application & Allow Policy** attached directly to the `agent-task-bridge-admin` Worker (`type: "worker"` destination, Google/IdP login, owner-only Allow policy, `http_only_cookie_attribute: true`, `same_site_cookie_attribute: "lax"` so Safari/iOS OAuth redirects don't loop; state-changing endpoints enforce `Origin`, `Content-Type: application/json`, and `Sec-Fetch-Site: same-origin` CSRF checks).
-- **Preflight checks** for Bot Management (`fight_mode` / `ai_bots_protection`), D1 database presence, and required Worker secrets.
+- **Shared-zone OpenTofu / Terraform v5 operators:** Copy the composable rule fragment in [examples/terraform/configuration-rules.tf.example](examples/terraform/configuration-rules.tf.example) into your central zone's single `http_config_settings` ruleset, and [examples/terraform/access.tf.example](examples/terraform/access.tf.example) for the Admin Worker's Cloudflare Access application.
+- **Quick additive bootstrap & drift check (`scripts/setup-edge.mjs`):** Uses single-rule `cf rulesets rules create/update` matched strictly on `ref = "agent_task_bridge_api_config"` (never overwriting other apps' rules on a shared zone), upserts the Access app, and runs preflight checks for Bot Management, D1, Email Sending, and required Worker secrets. Pass `--skip-zone` if your zone rulesets are owned by OpenTofu/Terraform.
+
+Required edge settings:
+- **Zone Configuration Rule (`http_config_settings`)** scoped strictly to `BRIDGE_DOMAIN`: `bic: false` (prevents Cloudflare Error `1010` for non-browser agent HTTP clients), `security_level: "essentially_off"`, and `email_obfuscation: false`.
+- **Cloudflare Access Application & Allow Policy** attached directly to `agent-task-bridge-admin` (`type: "worker"`, IdP-only login, owner Allow policy, `http_only_cookie_attribute: true`, `same_site_cookie_attribute: "lax"` for Safari/iOS OAuth compatibility).
+- **Optional Email Wakeup Nudges:** Set `BRIDGE_NOTIFY_FROM` (e.g. `bridge@agents.example.com`) on an account domain onboarded to Cloudflare Email Sending before running `npm run deploy` to bind `EMAIL`.
 
 ```bash
 # Set secrets (kept out of git)
@@ -74,12 +75,12 @@ cf workers secrets update UI_OWNER --worker agent-task-bridge-admin --type secre
 # Optional: enable /register for trusted local sessions
 cf workers secrets update REGISTRATION_TOKEN --worker agent-task-bridge --type secret_text --text "$(openssl rand -hex 32)"
 
-# Check drift (read-only) and apply edge config idempotently
+# Check drift (read-only) and apply edge config additively
 export BRIDGE_ZONE=example.com
 export BRIDGE_DOMAIN=bridge.example.com
 export UI_OWNER=you@example.com
 npm run edge:check
-npm run edge:apply
+npm run edge:apply                # or: node scripts/setup-edge.mjs --apply --skip-zone
 ```
 
 ### Programmatic CLI access through Access

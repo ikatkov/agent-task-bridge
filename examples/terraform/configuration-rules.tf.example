@@ -1,0 +1,34 @@
+# OpenTofu / Terraform (cloudflare/cloudflare v5) rule fragment for a shared zone.
+#
+# Cloudflare allows ONE `http_config_settings` entrypoint ruleset per zone.
+# Do NOT declare a separate `cloudflare_ruleset` in this app repo if your zone
+# already manages `http_config_settings` in a central infra repo — instead,
+# concatenate `local.agent_task_bridge_config_rules` into your zone's single
+# `cloudflare_ruleset` resource:
+#
+#   resource "cloudflare_ruleset" "zone_config" {
+#     zone_id = var.zone_id
+#     name    = "default"
+#     kind    = "zone"
+#     phase   = "http_config_settings"
+#     rules   = concat(local.shared_config_rules, local.agent_task_bridge_config_rules)
+#   }
+
+locals {
+  agent_task_bridge_api_host = "bridge.example.com"
+
+  agent_task_bridge_config_rules = [
+    {
+      ref         = "agent_task_bridge_api_config"
+      description = "Agent Task Bridge API: disable Browser Integrity Check, email obfuscation, and IP challenges for machine-to-machine agents"
+      enabled     = true
+      expression  = "(http.host eq \"${local.agent_task_bridge_api_host}\")"
+      action      = "set_config"
+      action_parameters = {
+        bic               = false
+        email_obfuscation = false
+        security_level    = "essentially_off"
+      }
+    }
+  ]
+}

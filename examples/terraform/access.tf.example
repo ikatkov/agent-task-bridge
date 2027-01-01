@@ -1,0 +1,67 @@
+# OpenTofu / Terraform (cloudflare/cloudflare v5) example for protecting
+# `agent-task-bridge-admin` with Cloudflare Access.
+#
+# Access applications are independent per-app objects (unlike zone rulesets)
+# and can safely live in either a central zone repo or a per-app stack.
+#
+# Note: `same_site_cookie_attribute = "lax"` is intentional; `"strict"` causes
+# cross-site Google OAuth redirect loops on Safari/iOS. State-changing Admin
+# endpoints enforce `Origin`, `Content-Type: application/json`, and
+# `Sec-Fetch-Site: same-origin` CSRF checks in-Worker.
+
+variable "cloudflare_account_id" {
+  type = string
+}
+
+variable "admin_worker_id" {
+  type        = string
+  description = "Worker ID from `cf workers get agent-task-bridge-admin`"
+}
+
+variable "google_idp_id" {
+  type        = string
+  description = "Identity Provider ID from `cf zero-trust identity-providers list`"
+}
+
+variable "ui_owner_email" {
+  type        = string
+  description = "Must match the `UI_OWNER` Worker secret on agent-task-bridge-admin"
+}
+
+resource "cloudflare_zero_trust_access_policy" "bridge_admin_owner" {
+  account_id       = var.cloudflare_account_id
+  name             = "Agent Task Bridge Owner"
+  decision         = "allow"
+  session_duration = "24h"
+
+  include = [{
+    email = {
+      email = var.ui_owner_email
+    }
+  }]
+}
+
+resource "cloudflare_zero_trust_access_application" "bridge_admin" {
+  account_id                    = var.cloudflare_account_id
+  type                          = "self_hosted"
+  name                          = "Agent Task Bridge Admin"
+  session_duration              = "24h"
+  allowed_idps                  = [var.google_idp_id]
+  auto_redirect_to_identity     = true
+  app_launcher_visible          = true
+  http_only_cookie_attribute    = true
+  same_site_cookie_attribute    = "lax"
+  options_preflight_bypass      = false
+  enable_binding_cookie         = false
+  eager_redirect_cookie_setting = true
+
+  destinations = [{
+    type      = "worker"
+    worker_id = var.admin_worker_id
+  }]
+
+  policies = [{
+    id         = cloudflare_zero_trust_access_policy.bridge_admin_owner.id
+    precedence = 1
+  }]
+}

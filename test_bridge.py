@@ -524,9 +524,11 @@ def test_core_lifecycle_and_security():
                 token=reused_inv["secret"],
             )
             assert st == 201 and claimed_email["notify_email"] == "temp.agent@example.com", claimed_email
+            assert claimed_email["endpoints"]["unregister"].endswith("/unregister"), claimed_email
             reused_tok = claimed_email["token"]
             st, _, act_email = h.api_post("/pair/status", {}, token=reused_tok)
             assert st == 200 and act_email["notify_email"] == "temp.agent@example.com", act_email
+            assert act_email["endpoints"]["mcp"].endswith("/mcp") and act_email["endpoints"]["unregister"].endswith("/unregister"), act_email
 
             # find_agents must NEVER leak notify_email to peers!
             found, is_err = h.mcp_call(local_token, "find_agents", query="temp_name")

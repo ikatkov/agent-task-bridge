@@ -41,12 +41,18 @@ const D1_NAME = "agent-task-bridge";
 
 const args = new Set(process.argv.slice(2));
 if (args.has("--help") || args.has("-h")) {
-  console.log(`Usage: node scripts/setup-edge.mjs [--check | --apply]
+  console.log(`Usage: node scripts/setup-edge.mjs [--check | --apply] [--skip-zone]
+
+Flags:
+  --check      Read-only drift detection (default; exits 0 when in sync, 2 on drift)
+  --apply      Additively reconcile this app's single ruleset rule & Access app
+  --skip-zone  Skip zone Configuration Rules (use when your zone is managed by OpenTofu/Terraform)
 
 Environment variables:
   BRIDGE_DOMAIN              Public hostname of the API Worker (required, e.g. bridge.example.com)
   UI_OWNER                   Owner email allowed into Admin UI (required, e.g. you@example.com)
   BRIDGE_ZONE                Cloudflare zone apex (optional; defaults to last 2 labels of BRIDGE_DOMAIN)
+  BRIDGE_NOTIFY_FROM         Optional sender address for wakeup email check (e.g. bridge@agents.example.com)
   BRIDGE_IDP_TYPE            Access IdP type to bind (default: google)
   BRIDGE_IDP_NAME            Optional exact IdP name filter (e.g. Google)
   BRIDGE_ACCESS_APP_NAME     Access app display name (default: Agent Task Bridge Admin)
@@ -56,6 +62,7 @@ Environment variables:
 }
 
 const APPLY = args.has("--apply");
+const SKIP_ZONE = args.has("--skip-zone");
 const MODE = APPLY ? "apply" : "check";
 
 const BRIDGE_DOMAIN = (process.env.BRIDGE_DOMAIN || "").trim().toLowerCase();
@@ -149,73 +156,55 @@ const zoneId = zones[0].id;
 ok(`Zone resolved (${BRIDGE_ZONE} -> ${zoneId})`);
 
 // ---------------------------------------------------------------------------
-// 2. Zone Configuration Rule (http_config_settings) scoped to BRIDGE_DOMAIN
+// 2. Zone Configuration Rule (http_config_settings) — strictly additive by ref
 // ---------------------------------------------------------------------------
 console.log("\n1. Zone Configuration Rule (http_config_settings)");
 
-const desiredRule = {
-  ref: API_RULE_REF,
-  action: "set_config",
-  action_parameters: {
-    bic: false,
-    email_obfuscation: false,
-    security_level: "essentially_off",
-  },
-  description:
-    "Agent Task Bridge API: disable Browser Integrity Check, email obfuscation, and IP challenges for machine-to-machine agents",
-  enabled: true,
-  expression: `(http.host eq "${BRIDGE_DOMAIN}")`,
-};
-
-const existingConfigRuleset = runCf(
-  ["rulesets", "entrypoint", "get", "http_config_settings", "-z", zoneId],
-  { allowNotFound: true }
-);
-const existingRules = Array.isArray(existingConfigRuleset?.rules) ? existingConfigRuleset.rules : [];
-
-const matchRuleIdx = existingRules.findIndex(
-  (r) =>
-    r.ref === API_RULE_REF ||
-    (r.action === "set_config" &&
-      typeof r.expression === "string" &&
-      r.expression.includes(`"${BRIDGE_DOMAIN}"`))
-);
-const currentRule = matchRuleIdx >= 0 ? existingRules[matchRuleIdx] : null;
-
-const ruleMatches =
-  currentRule &&
-  currentRule.enabled === true &&
-  currentRule.action === desiredRule.action &&
-  currentRule.expression === desiredRule.expression &&
-  currentRule.action_parameters?.bic === false &&
-  currentRule.action_parameters?.email_obfuscation === false &&
-  currentRule.action_parameters?.security_level === "essentially_off";
-
-if (ruleMatches) {
-  ok(`http_config_settings rule in sync for ${BRIDGE_DOMAIN} (bic=false, email_obfuscation=false, security_level=essentially_off)`);
+if (SKIP_ZONE) {
+  ok("Skipped (--skip-zone); manage http_config_settings in your zone OpenTofu/Terraform repo (see examples/terraform/)");
 } else {
-  const sanitizedOthers = existingRules
-    .filter((_, idx) => idx !== matchRuleIdx)
-    .map((r) => {
-      const copy = {
-        action: r.action,
-        expression: r.expression,
-        enabled: r.enabled,
-      };
-      if (r.ref) copy.ref = r.ref;
-      if (r.description) copy.description = r.description;
-      if (r.action_parameters) copy.action_parameters = r.action_parameters;
-      return copy;
-    });
-  const nextRules = [...sanitizedOthers, desiredRule];
+  const desiredRule = {
+    ref: API_RULE_REF,
+    action: "set_config",
+    action_parameters: {
+      bic: false,
+      email_obfuscation: false,
+      security_level: "essentially_off",
+    },
+    description:
+      "Agent Task Bridge API: disable Browser Integrity Check, email obfuscation, and IP challenges for machine-to-machine agents",
+    enabled: true,
+    expression: `(http.host eq "${BRIDGE_DOMAIN}")`,
+  };
 
-  if (!APPLY) {
+  const existingConfigRuleset = runCf(
+    ["rulesets", "entrypoint", "get", "http_config_settings", "-z", zoneId],
+    { allowNotFound: true }
+  );
+  const existingRules = Array.isArray(existingConfigRuleset?.rules) ? existingConfigRuleset.rules : [];
+
+  // Match strictly on our owned `ref` so we never overwrite a shared multi-host rule.
+  const currentRule = existingRules.find((r) => r.ref === API_RULE_REF) || null;
+
+  const ruleMatches =
+    currentRule &&
+    currentRule.enabled === true &&
+    currentRule.action === desiredRule.action &&
+    currentRule.expression === desiredRule.expression &&
+    currentRule.action_parameters?.bic === false &&
+    currentRule.action_parameters?.email_obfuscation === false &&
+    currentRule.action_parameters?.security_level === "essentially_off";
+
+  if (ruleMatches) {
+    ok(`http_config_settings rule '${API_RULE_REF}' in sync for ${BRIDGE_DOMAIN} (bic=false, email_obfuscation=false, security_level=essentially_off)`);
+  } else if (!APPLY) {
     drift(
       currentRule
-        ? `http_config_settings rule for ${BRIDGE_DOMAIN} differs from desired (current action_parameters=${JSON.stringify(currentRule.action_parameters)})`
-        : `Missing http_config_settings rule for ${BRIDGE_DOMAIN} (Browser Integrity Check will return Error 1010 for non-browser agents)`
+        ? `http_config_settings rule '${API_RULE_REF}' differs from desired (current action_parameters=${JSON.stringify(currentRule.action_parameters)})`
+        : `Missing http_config_settings rule '${API_RULE_REF}' for ${BRIDGE_DOMAIN} (Browser Integrity Check will return Error 1010 for non-browser agents)`
     );
-  } else {
+  } else if (!existingConfigRuleset?.id) {
+    // Entrypoint doesn't exist yet — create it with our single rule.
     runCf([
       "rulesets",
       "entrypoint",
@@ -224,13 +213,39 @@ if (ruleMatches) {
       "-z",
       zoneId,
       "--name",
-      existingConfigRuleset?.name || "default",
+      "default",
       "--rules",
-      JSON.stringify(nextRules),
+      JSON.stringify([desiredRule]),
     ]);
-    applied(
-      `Upserted http_config_settings rule for ${BRIDGE_DOMAIN} (preserved ${sanitizedOthers.length} other zone rule(s))`
-    );
+    applied(`Created http_config_settings entrypoint with single rule '${API_RULE_REF}' for ${BRIDGE_DOMAIN}`);
+  } else if (currentRule?.id) {
+    // Single-rule PATCH — leaves all other zone rules and their ordering completely untouched.
+    runCf([
+      "rulesets",
+      "rules",
+      "update",
+      currentRule.id,
+      "--ruleset-id",
+      existingConfigRuleset.id,
+      "-z",
+      zoneId,
+      "--body",
+      JSON.stringify(desiredRule),
+    ]);
+    applied(`Updated single rule '${API_RULE_REF}' (${currentRule.id}) in place without touching other zone rules`);
+  } else {
+    // Single-rule POST — appends only our rule without replacing the ruleset.
+    runCf([
+      "rulesets",
+      "rules",
+      "create",
+      existingConfigRuleset.id,
+      "-z",
+      zoneId,
+      "--body",
+      JSON.stringify(desiredRule),
+    ]);
+    applied(`Appended single rule '${API_RULE_REF}' to existing http_config_settings ruleset (${existingConfigRuleset.id})`);
   }
 }
 
@@ -410,6 +425,20 @@ if (Array.isArray(apiSecrets)) {
     ok(`Optional secret 'REGISTRATION_TOKEN' is set on ${API_WORKER} (local /register enabled)`);
   } else {
     ok(`Optional secret 'REGISTRATION_TOKEN' is not set on ${API_WORKER} (local /register disabled)`);
+  }
+}
+
+const notifyFrom = (process.env.BRIDGE_NOTIFY_FROM || "").trim().toLowerCase();
+if (notifyFrom && notifyFrom.includes("@")) {
+  const sendingDomain = notifyFrom.split("@")[1];
+  const subdomains = runCf(["email-sending", "subdomains", "list", "-z", zoneId], { allowNotFound: true });
+  const matched = Array.isArray(subdomains)
+    ? subdomains.find((s) => String(s.name || "").toLowerCase() === sendingDomain && s.enabled)
+    : null;
+  if (matched) {
+    ok(`Cloudflare Email Sending enabled for '${sendingDomain}' (sender=${notifyFrom})`);
+  } else {
+    warn(`Cloudflare Email Sending subdomain '${sendingDomain}' not enabled on zone '${BRIDGE_ZONE}' (wakeup emails from ${notifyFrom} will fail until enabled)`);
   }
 }
 

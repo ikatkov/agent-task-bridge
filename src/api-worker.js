@@ -55,6 +55,16 @@ function getTrustGate(ctx) {
   return ctx?.exports?.TrustGate ? ctx.exports.TrustGate.getByName("bridge") : null;
 }
 
+function buildEndpoints(env, requestUrl) {
+  const base = (env.BRIDGE_PUBLIC_BASE || requestUrl.origin).replace(/\/+$/, "");
+  return {
+    mcp: `${base}/mcp`,
+    api_base: `${base}/api`,
+    status: `${base}/pair/status`,
+    unregister: `${base}/unregister`,
+  };
+}
+
 function isoMs(ms) {
   return ms == null ? null : new Date(ms).toISOString();
 }
@@ -702,6 +712,7 @@ async function handleFetch(request, env, ctx) {
         description: created.description,
         scope: created.scope,
         notify_email: created.notify_email ?? null,
+        endpoints: buildEndpoints(env, url),
         token: created.token,
       },
       201
@@ -755,6 +766,7 @@ async function handleFetch(request, env, ctx) {
         notify_email: claimed.notify_email ?? null,
         state: claimed.state,
         expires_at: claimed.expires_at,
+        endpoints: buildEndpoints(env, url),
         token: claimed.token,
       },
       201
@@ -800,6 +812,7 @@ async function handleFetch(request, env, ctx) {
       target: current.target_name ?? null,
       notify_email: current.notify_email ?? null,
       state: current.state,
+      endpoints: buildEndpoints(env, url),
     });
   }
 
