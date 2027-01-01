@@ -12,7 +12,10 @@ function resolveBuildSha() {
 }
 
 export default defineConfig(({ mode }) => {
-  const db = bindings.d1({ name: "agent-task-bridge", id: env.BRIDGE_D1_ID });
+  const apiWorkerName = (env.BRIDGE_WORKER_NAME || "agent-task-bridge").trim();
+  const adminWorkerName = (env.BRIDGE_ADMIN_WORKER_NAME || "agent-task-bridge-admin").trim();
+  const d1Name = (env.BRIDGE_D1_NAME || "agent-task-bridge").trim();
+  const db = bindings.d1({ name: d1Name, id: env.BRIDGE_D1_ID });
   const apiDomain = (env.BRIDGE_DOMAIN || "bridge.example.com").trim();
   const adminDomain = (env.BRIDGE_ADMIN_DOMAIN || "bridge-admin.example.com").trim();
   const repoUrl = (env.BRIDGE_REPO_URL || "https://github.com/ikatkov/agent-task-bridge").trim();
@@ -22,7 +25,7 @@ export default defineConfig(({ mode }) => {
   if (mode === "admin") {
     return {
       worker: {
-        name: "agent-task-bridge-admin",
+        name: adminWorkerName,
         compatibilityDate: "2026-11-01",
         entrypoint: "admin/worker.js",
         domains: [adminDomain],
@@ -48,7 +51,7 @@ export default defineConfig(({ mode }) => {
           BUILD_SHA: bindings.text(buildSha),
           DB: db,
           TRUST_GATE: bindings.durableObject({
-            worker: "agent-task-bridge",
+            worker: apiWorkerName,
             exportName: "TrustGate",
           }),
         },
@@ -58,7 +61,7 @@ export default defineConfig(({ mode }) => {
 
   return {
     worker: {
-      name: "agent-task-bridge",
+      name: apiWorkerName,
       compatibilityDate: "2026-11-01",
       entrypoint: "src/api-worker.js",
       domains: [apiDomain],

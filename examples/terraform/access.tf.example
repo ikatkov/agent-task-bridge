@@ -51,9 +51,8 @@ resource "cloudflare_zero_trust_access_application" "bridge_admin" {
   app_launcher_visible          = true
   http_only_cookie_attribute    = true
   same_site_cookie_attribute    = "lax"
-  options_preflight_bypass      = false
-  enable_binding_cookie         = false
-  eager_redirect_cookie_setting = true
+  options_preflight_bypass   = false
+  enable_binding_cookie      = false
 
   destinations = [{
     type      = "worker"
