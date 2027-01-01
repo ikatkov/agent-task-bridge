@@ -78,7 +78,7 @@ function toBridgeAgent(row: RawAgentRow | null): BridgeAgentRecord | undefined {
 
 function normalizeWindowSeconds(raw: number | undefined | null): number {
   if (typeof raw === "number" && TRUST_WINDOWS.includes(raw)) return raw;
-  return 300;
+  return 43200;
 }
 
 export class TrustGate extends DurableObject<TrustGateEnv> {
@@ -278,7 +278,7 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
         acceptMostPromoteAfter,
         acceptMostMinSpanMs: acceptMostMinSpanSec * 1000,
         familiarityThreshold,
-        waitWindowMs: effectiveWaitMs(300),
+        waitWindowMs: effectiveWaitMs(43200),
         expiresAfterMs: 72 * 60 * 60 * 1000,
         verifyRequired: true,
       }),
@@ -967,5 +967,31 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
       }
     }
     await this.syncAlarm();
+  }
+
+  async nudgeTask(taskId: string): Promise<{ ok: boolean; status: string; at?: number }> {
+    const row = await this.env.DB.prepare(
+      `SELECT id, recipient_id, sender_name, kind, status
+       FROM tasks WHERE id = ?1`
+    )
+      .bind(taskId)
+      .first<{
+        id: string;
+        recipient_id: string;
+        sender_name: string;
+        kind: string;
+        status: string;
+      }>();
+    if (!row || row.status !== "pending") {
+      return { ok: false, status: "task_not_pending" };
+    }
+    return maybeSendTaskNudge(this.env, this.env.DB, {
+      taskId: row.id,
+      recipientId: row.recipient_id,
+      senderName: row.sender_name,
+      kind: row.kind,
+      notBefore: null,
+      force: true,
+    });
   }
 }

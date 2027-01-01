@@ -461,7 +461,7 @@ export async function touchLastSeen(db, agent) {
 
 export async function createInvite(
   db,
-  { alias = null, scope, targetAgentId = null, trustLevel = "autonomous", trustWindowSeconds = 300 },
+  { alias = null, scope, targetAgentId = null, trustLevel = "autonomous", trustWindowSeconds = 43200 },
   actor
 ) {
   const a = requireActor(actor);
@@ -728,7 +728,7 @@ export async function mintAgent(
     targetAgentId = null,
     ttlSeconds = null,
     trustLevel = "autonomous",
-    trustWindowSeconds = 300,
+    trustWindowSeconds = 43200,
     notifyEmail = null,
   },
   actor

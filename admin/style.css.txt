@@ -256,16 +256,25 @@ ul.list .actions button { padding: 4px 11px; font-size: 13px; }
   margin-top: 12px;
   padding: 14px;
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px 14px;
   align-items: end;
   border-radius: 9px;
   background: #e8f0f3;
 }
 .edit-panel label { min-width: 0; }
-.edit-panel label.full-span { grid-column: 1 / -1; }
+.edit-panel input,
+.edit-panel select {
+  width: 100%;
+  height: 38px;
+  box-sizing: border-box;
+}
+.edit-panel .full-span { grid-column: 1 / -1; }
 .edit-panel .actions { grid-column: 1 / -1; justify-content: flex-start; padding-top: 2px; }
 ul.list .edit-panel .actions button { padding: 7px 14px; font-size: 14px; }
+@media (max-width: 640px) {
+  .edit-panel { grid-template-columns: minmax(0, 1fr); }
+}
 .empty { padding: 8px 0 28px; color: var(--muted); font-size: 14px; }
 .chat-feed .empty { max-width: 46ch; margin: 18vh auto 0; text-align: center; font-size: 15px; }
 .endpoint { font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }

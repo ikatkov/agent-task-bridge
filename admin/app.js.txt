@@ -100,10 +100,41 @@ const TRUST_SOURCES = {
 };
 
 const AUTOMATIC_APPROVAL_LABELS = {
-  wait_then_act: "Approved automatically by Wait, then act",
-  accept_most: "Approved automatically by Accept most: a familiar message",
-  autonomous: "Approved automatically by Autonomous",
+  wait_then_act: 'Approved automatically by "Wait, then act"',
+  accept_most: 'Approved automatically by "Accept most" (familiar message)',
+  autonomous: 'Approved automatically by "Autonomous"',
 };
+
+function demoteTargetFor(approvedByLevel) {
+  if (approvedByLevel === "autonomous") return "accept_most";
+  if (approvedByLevel === "accept_most") return "wait_then_act";
+  if (approvedByLevel === "wait_then_act") return "always_ask";
+  return null;
+}
+
+function demoteButtonLabel(approvedByLevel, currentMode = null) {
+  const target = demoteTargetFor(approvedByLevel);
+  if (!target) return "Demote trust";
+  if (currentMode && trustLevelRank(currentMode) <= trustLevelRank(target)) {
+    return "Reset trust record";
+  }
+  return `Demote to "${trustLevelMeta(target).name}"`;
+}
+
+function demoteHintText(approvedByLevel, currentMode = null) {
+  const target = demoteTargetFor(approvedByLevel);
+  if (!target) return "Lower this agent's trust level and reset its record.";
+  if (currentMode && trustLevelRank(currentMode) <= trustLevelRank(target)) {
+    return `Already at or below "${trustLevelMeta(target).name}". Clicking below resets this pattern's record.`;
+  }
+  if (target === "always_ask") {
+    return 'Demote this agent to "Always ask" so future messages require your approval, and reset its record.';
+  }
+  if (target === "wait_then_act") {
+    return 'Demote this agent to "Wait, then act" and reset learned familiarity for this pattern.';
+  }
+  return `Demote this agent to "${trustLevelMeta(target).name}" and reset its record.`;
+}
 
 function trustLevelMeta(id) {
   return TRUST_LEVELS.find((l) => l.id === id) || TRUST_LEVELS[0];
@@ -114,8 +145,10 @@ function trustLevelRank(id) {
   return idx === -1 ? 0 : idx;
 }
 
+const DEFAULT_TRUST_WINDOW = 43200;
+
 function fmtDuration(seconds) {
-  const sec = Number(seconds) || 300;
+  const sec = Number(seconds) || DEFAULT_TRUST_WINDOW;
   const hours = sec / 3600;
   if (Number.isInteger(hours) && hours >= 1) return hours + (hours === 1 ? " hour" : " hours");
   const mins = Math.max(1, Math.round(sec / 60));
@@ -123,7 +156,7 @@ function fmtDuration(seconds) {
 }
 
 function fmtShortWindow(seconds) {
-  const sec = Number(seconds) || 300;
+  const sec = Number(seconds) || DEFAULT_TRUST_WINDOW;
   if (sec >= 3600) return `${Math.round(sec / 3600)}h`;
   return `${Math.max(1, Math.round(sec / 60))}m`;
 }
@@ -195,8 +228,7 @@ function formatTrustBadge(trustLevel, windowSeconds) {
   return { text: label, cls };
 }
 
-function renderTrustPicker(containerId, summaryId, windowWrapId, selectedLevel, onPick) {
-  const container = el(containerId);
+function renderTrustPickerNodes(container, summary, selectedLevel, onPick) {
   if (!container) return;
   const nodes = TRUST_LEVELS.map((level) => {
     const selected = level.id === selectedLevel;
@@ -211,7 +243,6 @@ function renderTrustPicker(containerId, summaryId, windowWrapId, selectedLevel, 
   container.replaceChildren(...nodes);
 
   const meta = trustLevelMeta(selectedLevel);
-  const summary = el(summaryId);
   if (summary) {
     const note =
       selectedLevel === "accept_most"
@@ -219,13 +250,17 @@ function renderTrustPicker(containerId, summaryId, windowWrapId, selectedLevel, 
         : "Direction scope still applies. You can change trust later.";
     summary.replaceChildren(makeShieldIcon(meta.icon), make("span", "", `${meta.name}: ${note}`));
   }
+}
+
+function renderTrustPicker(containerId, summaryId, windowWrapId, selectedLevel, onPick) {
+  renderTrustPickerNodes(el(containerId), el(summaryId), selectedLevel, onPick);
   const winWrap = el(windowWrapId);
   if (winWrap) winWrap.hidden = selectedLevel !== "wait_then_act";
 }
 
 function makeAgentTrustStrip(agent) {
   const mode = agent.trust_level || "autonomous";
-  const win = agent.trust_window_seconds || 300;
+  const win = agent.trust_window_seconds || DEFAULT_TRUST_WINDOW;
   const meta = trustLevelMeta(mode);
   const btn = makeButton("agent-trust-pill", "", () => openTrustPanel(agent.id));
   btn.title = `Trust: ${meta.name}. Open trust settings & history`;
@@ -1349,24 +1384,44 @@ function makeTrustFooter(t) {
   const nudgeBadge = makeNudgeBadge(t);
   const info = t.trust || {};
   const source = info.approval_source || t.trust_approved_by || null;
-  if (!t.trust_action_id && !nudgeBadge) return null;
-  if (!source && !nudgeBadge) return null;
+  const canNudge = t.status === "pending";
+  if (!t.trust_action_id && !nudgeBadge && !canNudge) return null;
+  if (!source && !nudgeBadge && !canNudge) return null;
 
   const foot = make("div", "msg-trust-foot");
   if (nudgeBadge) foot.append(nudgeBadge);
+  if (canNudge) {
+    const nudgeBtn = makeButton("text-link-btn", nudgeBadge ? "Re-send wakeup email" : "Send wakeup email", async () => {
+      nudgeBtn.disabled = true;
+      try {
+        const res = await apiPost("/api/nudge-task", { id: t.id });
+        setNotice(
+          res.ok
+            ? `Wakeup email sent to ${t.recipient}.`
+            : `Wakeup email not sent (${res.status}).`,
+          !res.ok
+        );
+        await refresh();
+      } catch (e) {
+        setNotice("Wakeup email failed: " + e.message, true);
+        nudgeBtn.disabled = false;
+      }
+    });
+    foot.append(nudgeBtn);
+  }
   if (t.trust_action_id && source) {
     const isAuto = source === "wait_then_act" || source === "accept_most" || source === "autonomous";
     let label = "";
     if (info.released_by) {
-      label = `Released early by ${info.released_by}`;
+      label = `Released early from "Wait, then act" by ${info.released_by}`;
     } else if (source === "human") {
       label = "Approved by you";
     } else if (source === "wait_then_act") {
-      label = "Queued by Wait, then act; no one stopped it";
+      label = 'Queued by "Wait, then act"; no one stopped it';
     } else if (source === "accept_most") {
-      label = "Approved automatically by Accept most (familiar)";
+      label = 'Approved automatically by "Accept most" (familiar)';
     } else if (source === "autonomous") {
-      label = "Approved automatically by Autonomous";
+      label = 'Approved automatically by "Autonomous"';
     }
     foot.append(make("span", "", label));
 
@@ -1376,16 +1431,17 @@ function makeTrustFooter(t) {
     if (info.should_have_asked) {
       const moved = info.should_have_asked.toRung;
       const msg = moved
-        ? `Moved down to ${trustLevelMeta(moved).name}`
-        : "Noted (already below approver)";
+        ? `Demoted to "${trustLevelMeta(moved).name}"`
+        : "Record reset";
       foot.append(badge(msg, "warn"));
     } else if (isAuto && t.status === "done" && info.can_say_should_have_asked) {
-      const shaBtn = makeButton("text-link-btn warn-btn", "Should have asked me", async () => {
+      const senderAgent = (currentState?.agents || []).find((ag) => ag.id === t.sender_id);
+      const shaBtn = makeButton("text-link-btn warn-btn", demoteButtonLabel(source, senderAgent?.trust_level), async () => {
         shaBtn.disabled = true;
         try {
           const res = await apiPost("/api/review/should-have-asked", { id: t.trust_action_id });
           const msg = res.moved_to
-            ? `Moved ${t.sender} down to ${trustLevelMeta(res.moved_to).name}. Its record starts again.`
+            ? `Demoted ${t.sender} to "${trustLevelMeta(res.moved_to).name}". Its record starts again.`
             : `Noted for ${t.sender}. Its record starts again.`;
           setNotice(msg);
           await refresh();
@@ -1546,9 +1602,9 @@ function renderInvites(invites) {
 function makeEditPanel(agent) {
   const panel = make("div", "edit-panel");
 
-  const aliasLbl = make("label", "", "Address alias (optional — blank for UUID-only)");
+  const aliasLbl = make("label", "", "Address alias (optional)");
   const aliasInp = document.createElement("input");
-  aliasInp.placeholder = "e.g. muse, dot";
+  aliasInp.placeholder = "e.g. muse, dot (blank = UUID-only)";
   aliasInp.maxLength = 64;
   aliasInp.pattern = "[a-z][a-z0-9_-]{0,63}";
   aliasInp.autocomplete = "off";
@@ -1568,7 +1624,7 @@ function makeEditPanel(agent) {
   scopeSel.value = agent.scope;
   scopeLbl.append(scopeSel);
 
-  const targetLbl = make("label", "", "Target recipient");
+  const targetLbl = make("label", "full-span", "Target recipient");
   const targetSel = document.createElement("select");
   const receivers = (currentState?.agents || []).filter(
     (a) => a.state === "active" && a.scope !== "send" && a.id !== agent.id
@@ -1580,28 +1636,41 @@ function makeEditPanel(agent) {
   targetLbl.append(targetSel);
   targetLbl.hidden = scopeSel.value !== "send";
 
-  const trustLbl = make("label", "", "Trust level");
-  const trustSel = document.createElement("select");
-  trustSel.dataset.key = "trust:" + agent.id;
-  for (const level of TRUST_LEVELS) {
-    const opt = make("option", "", `${level.name} — ${level.short}`);
-    opt.value = level.id;
-    trustSel.append(opt);
-  }
-  trustSel.value = agent.trust_level || "autonomous";
-  trustLbl.append(trustSel);
-  trustLbl.hidden = scopeSel.value === "receive";
+  let selectedTrust = agent.trust_level || "autonomous";
+  const trustWrap = make("div", "trust-field full-span");
+  trustWrap.append(make("span", "field-title", "Trust level"));
+  const trustPicker = make("div", "trust-picker");
+  trustPicker.setAttribute("role", "group");
+  trustPicker.setAttribute("aria-label", "Agent trust level");
+  const trustSummary = make("p", "trust-picker-summary");
+  trustSummary.setAttribute("aria-live", "polite");
+  trustWrap.append(trustPicker, trustSummary);
 
-  const winLbl = make("label", "", "Time to stop");
+  const winLbl = make("label", "full-span", "Time to stop a message");
   const winSel = document.createElement("select");
   for (const sec of TRUST_WINDOWS) {
     const opt = make("option", "", fmtDuration(sec));
     opt.value = String(sec);
     winSel.append(opt);
   }
-  winSel.value = String(agent.trust_window_seconds || 300);
+  winSel.value = String(agent.trust_window_seconds || DEFAULT_TRUST_WINDOW);
   winLbl.append(winSel);
-  winLbl.hidden = scopeSel.value === "receive" || trustSel.value !== "wait_then_act";
+
+  const syncTrustVisibility = () => {
+    targetLbl.hidden = scopeSel.value !== "send";
+    trustWrap.hidden = scopeSel.value === "receive";
+    winLbl.hidden = scopeSel.value === "receive" || selectedTrust !== "wait_then_act";
+  };
+  const renderEditTrustPicker = () => {
+    renderTrustPickerNodes(trustPicker, trustSummary, selectedTrust, (level) => {
+      selectedTrust = level;
+      renderEditTrustPicker();
+      syncTrustVisibility();
+    });
+  };
+  renderEditTrustPicker();
+  syncTrustVisibility();
+  scopeSel.onchange = syncTrustVisibility;
 
   const emailLbl = make("label", "full-span", "Wakeup email (optional)");
   const emailInp = document.createElement("input");
@@ -1614,14 +1683,6 @@ function makeEditPanel(agent) {
   emailInp.value = agent.notify_email || "";
   emailLbl.append(emailInp);
 
-  const syncTrustVisibility = () => {
-    targetLbl.hidden = scopeSel.value !== "send";
-    trustLbl.hidden = scopeSel.value === "receive";
-    winLbl.hidden = scopeSel.value === "receive" || trustSel.value !== "wait_then_act";
-  };
-  scopeSel.onchange = syncTrustVisibility;
-  trustSel.onchange = syncTrustVisibility;
-
   const saveBtn = makeButton("", "Save", async () => {
     const nextScope = scopeSel.value;
     const nextTarget = nextScope === "send" ? targetSel.value : null;
@@ -1629,8 +1690,8 @@ function makeEditPanel(agent) {
       setNotice("Select an active receiving target for Agent asks only.", true);
       return;
     }
-    const nextTrustLevel = trustSel.value;
-    const nextWindow = Number(winSel.value) || 300;
+    const nextTrustLevel = selectedTrust;
+    const nextWindow = Number(winSel.value) || DEFAULT_TRUST_WINDOW;
     const warnings = [];
     if (nextScope === "exchange" && agent.scope !== "exchange") {
       warnings.push("This widens permissions to Bi-directional (can both send and receive tasks).");
@@ -1678,7 +1739,7 @@ function makeEditPanel(agent) {
 
   const actions = make("div", "actions");
   actions.append(saveBtn, cancelBtn);
-  panel.append(aliasLbl, scopeLbl, targetLbl, trustLbl, winLbl, emailLbl, actions);
+  panel.append(aliasLbl, scopeLbl, targetLbl, trustWrap, winLbl, emailLbl, actions);
   return panel;
 }
 
@@ -1945,10 +2006,10 @@ function whyAskedSentence(a) {
   if (b.reason === "unfamiliar") {
     const have = Array.isArray(b.examples) ? b.examples.length : 0;
     const need = b.needed || 3;
-    return `Accept most has not seen enough earlier '${kind}' messages to '${recipient}' yet (${have} of ${need}).`;
+    return `"Accept most" has not seen enough earlier '${kind}' messages to '${recipient}' yet (${have} of ${need}).`;
   }
   if (b.reason === "corrected") {
-    return `A later correction on '${kind}' messages to '${recipient}' means Accept most asks you again.`;
+    return `A later correction on '${kind}' messages to '${recipient}' means "Accept most" asks you again.`;
   }
   if (b.reason === "review_expires") {
     return "The review window would expire before the waiting time ends, so this message asks for your approval.";
@@ -1959,7 +2020,7 @@ function whyAskedSentence(a) {
   if (b.withdrawnReason) {
     return `Returned to approval: ${b.withdrawnReason}.`;
   }
-  return "Always ask needs your approval for each message.";
+  return '"Always ask" needs your approval for each message.';
 }
 
 function recentProvenanceSentence(a) {
@@ -1968,14 +2029,14 @@ function recentProvenanceSentence(a) {
   if (a.status === "vetoed") return `Stopped before delivery${a.error ? ` (${a.error})` : ""}.`;
   if (a.status === "cancelled") return `Cancelled${a.error ? ` (${a.error})` : ""}.`;
   if (a.status === "expired") return "Expired before anyone decided.";
-  if (a.releasedBy) return `Queued by Wait, then act; released early by ${a.releasedBy}.`;
+  if (a.releasedBy) return `Queued by "Wait, then act"; released early by ${a.releasedBy}.`;
   if (src === "human") return `Approved by ${a.approvedBy || "you"}.`;
-  if (src === "wait_then_act") return "Queued by Wait, then act; delivered after the waiting window.";
+  if (src === "wait_then_act") return 'Queued by "Wait, then act"; delivered after the waiting window.';
   if (src === "accept_most") {
     const n = a.decisionBasis?.examples?.length || 3;
-    return `Approved automatically by Accept most (${n} earlier matching messages).`;
+    return `Approved automatically by "Accept most" (${n} earlier matching messages).`;
   }
-  if (src === "autonomous") return "Approved automatically by Autonomous.";
+  if (src === "autonomous") return 'Approved automatically by "Autonomous".';
   return capitalize(a.status);
 }
 
@@ -2187,16 +2248,17 @@ function renderReviewQueue() {
         if (a.shouldHaveAsked) {
           const moved = a.shouldHaveAsked.toRung;
           actions.append(
-            badge(moved ? `Moved down to ${trustLevelMeta(moved).name}` : "Should have asked noted", "warn")
+            badge(moved ? `Demoted to "${trustLevelMeta(moved).name}"` : "Record reset", "warn")
           );
         } else if (a.status === "completed" && isAuto) {
-          const shaBtn = makeButton("danger", "Should have asked me", async () => {
+          const senderAgent = (currentState?.agents || []).find((ag) => ag.id === a.spec?.caller?.actor);
+          const shaBtn = makeButton("danger", demoteButtonLabel(a.approvalSource, senderAgent?.trust_level), async () => {
             shaBtn.disabled = true;
             try {
               const res = await apiPost("/api/review/should-have-asked", { id: a.id });
               setNotice(
                 res.moved_to
-                  ? `Moved down to ${trustLevelMeta(res.moved_to).name}. Its record starts again.`
+                  ? `Demoted to "${trustLevelMeta(res.moved_to).name}". Its record starts again.`
                   : "Noted. Its record starts again."
               );
               await refresh();
@@ -2260,12 +2322,12 @@ function renderReviewQueue() {
           make(
             "p",
             "",
-            `${nextMeta.name} might fit: ${clauses(env.promotionCandidate.reasons)}. Nothing changes unless you choose it.`
+            `"${nextMeta.name}" might fit: ${clauses(env.promotionCandidate.reasons)}. Nothing changes unless you choose it.`
           )
         );
         const sActions = make("div", "actions");
         sActions.append(
-          makeButton("", `Review & move to ${nextMeta.name}`, () =>
+          makeButton("", `Review & move to "${nextMeta.name}"`, () =>
             openTrustPanel(env.actor, env.promotionCandidate.nextRung)
           )
         );
@@ -2337,7 +2399,7 @@ async function openTrustPanel(agentId, proposedMode = null) {
     if (proposedMode && proposedMode !== view.mode) {
       sidePanelState.draft = {
         mode: proposedMode,
-        window: view.window_seconds || 300,
+        window: view.window_seconds || DEFAULT_TRUST_WINDOW,
         source: "suggestion",
       };
     }
@@ -2513,11 +2575,11 @@ function makeTrustHistorySection(view) {
     const body = make("div");
     let title = "";
     if (ev.type === "created") {
-      title = `Started at ${trustLevelMeta(ev.toRung).name}`;
+      title = `Started at "${trustLevelMeta(ev.toRung).name}"`;
     } else if (ev.type === "wait_window_changed") {
-      title = `Wait, then act: ${fmtDuration((ev.fromWindowMs || 300000) / 1000)} → ${fmtDuration((ev.toWindowMs || 300000) / 1000)}`;
+      title = `"Wait, then act": ${fmtDuration((ev.fromWindowMs || 43200000) / 1000)} → ${fmtDuration((ev.toWindowMs || 43200000) / 1000)}`;
     } else {
-      title = `${trustLevelMeta(ev.fromRung).name} → ${trustLevelMeta(ev.toRung).name}`;
+      title = `"${trustLevelMeta(ev.fromRung).name}" → "${trustLevelMeta(ev.toRung).name}"`;
     }
     const metaParts = [];
     if (ev.actor) metaParts.push(ev.actor);
@@ -2574,7 +2636,7 @@ function renderSidePanel() {
     body.append(
       makeTrustCircles(view, draft?.mode || null, (pick) => {
         sidePanelState.draft = pick
-          ? { mode: pick, window: view.window_seconds || 300, source: "settings_review", reason: "" }
+          ? { mode: pick, window: view.window_seconds || DEFAULT_TRUST_WINDOW, source: "settings_review", reason: "" }
           : null;
         renderSidePanel();
       })
@@ -2588,7 +2650,7 @@ function renderSidePanel() {
       if (view.mode === "wait_then_act") {
         body.append(
           makeButton("secondary", "Change waiting time", () => {
-            sidePanelState.draft = { mode: view.mode, window: view.window_seconds || 300, source: "settings_review", reason: "" };
+            sidePanelState.draft = { mode: view.mode, window: view.window_seconds || DEFAULT_TRUST_WINDOW, source: "settings_review", reason: "" };
             renderSidePanel();
           })
         );
@@ -2608,7 +2670,7 @@ function renderSidePanel() {
           makeButton("", `Review ${nextMeta.name}`, () => {
             sidePanelState.draft = {
               mode: view.suggestion.mode,
-              window: view.window_seconds || 300,
+              window: view.window_seconds || DEFAULT_TRUST_WINDOW,
               source: "suggestion",
               reason: "",
             };
@@ -2636,11 +2698,11 @@ function renderSidePanel() {
 
     const patSec = make("section");
     patSec.append(
-      make("h3", "", "Learned familiarity (Accept most)"),
+      make("h3", "", 'Learned familiarity ("Accept most")'),
       make(
         "p",
         "trust-subtle",
-        "Accept most auto-approves a (recipient, kind) pair after 3 clean completions that you approved or that ran after waiting without being stopped."
+        '"Accept most" auto-approves a (recipient, kind) pair after 3 clean completions that you approved or that ran after waiting without being stopped.'
       )
     );
     const patterns = view.learned_patterns || [];
@@ -2663,7 +2725,7 @@ function renderSidePanel() {
     const a = x.action;
     const facts = a.spec?.facts || {};
     if (a.releasedBy) {
-      body.append(make("p", "why-approver", "Released early from Wait, then act"));
+      body.append(make("p", "why-approver", 'Released early from "Wait, then act"'));
     } else if (x.approved_by_level) {
       body.append(make("p", "why-approver", AUTOMATIC_APPROVAL_LABELS[x.approved_by_level] || x.approved_by_level));
     }
@@ -2690,22 +2752,15 @@ function renderSidePanel() {
           "p",
           "",
           moved
-            ? `Moved down to ${trustLevelMeta(moved).name}. Its record starts again.`
-            : `Noted. It was already below ${trustLevelMeta(x.should_have_asked.approvedMode).name}, so its level stays. Its record starts again.`
+            ? `Demoted to "${trustLevelMeta(moved).name}". Its record starts again.`
+            : `Noted. Already at or below "${trustLevelMeta(x.should_have_asked.approvedMode).name}", so its level stays. Its record starts again.`
         )
       );
       body.append(shaBox);
     } else if (x.can_say_should_have_asked) {
-      shaBox.append(
-        make(
-          "p",
-          "trust-subtle",
-          a.releasedBy
-            ? "Want future messages from this agent to require approval instead of queuing?"
-            : "Did this message run automatically when you expected to approve it first?"
-        )
-      );
-      const shaBtn = makeButton("danger", "Should have asked me", async () => {
+      const currentMode = sidePanelState.view?.mode || null;
+      shaBox.append(make("p", "trust-subtle", demoteHintText(x.approved_by_level, currentMode)));
+      const shaBtn = makeButton("danger", demoteButtonLabel(x.approved_by_level, currentMode), async () => {
         shaBtn.disabled = true;
         try {
           const res = await apiPost("/api/review/should-have-asked", { id: a.id });
@@ -2719,7 +2774,7 @@ function renderSidePanel() {
           }
           setNotice(
             res.moved_to
-              ? `Moved down to ${trustLevelMeta(res.moved_to).name}. Its record starts again.`
+              ? `Demoted to "${trustLevelMeta(res.moved_to).name}". Its record starts again.`
               : "Noted. Its record starts again."
           );
           await refresh();
@@ -2740,7 +2795,7 @@ function renderSidePanel() {
       trustSec.append(
         makeTrustCircles(view, draft?.mode || null, (pick) => {
           sidePanelState.draft = pick
-            ? { mode: pick, window: view.window_seconds || 300, source: "action_review", reason: "" }
+            ? { mode: pick, window: view.window_seconds || DEFAULT_TRUST_WINDOW, source: "action_review", reason: "" }
             : null;
           renderSidePanel();
         })
@@ -3074,7 +3129,7 @@ el("invite-form").onsubmit = async (event) => {
     return;
   }
   const aliasRaw = el("invite-alias").value.trim().toLowerCase();
-  const trust_window_seconds = Number(el("invite-window").value) || 300;
+  const trust_window_seconds = Number(el("invite-window").value) || DEFAULT_TRUST_WINDOW;
   el("invite-btn").disabled = true;
   hideInvite();
   setNotice("");
@@ -3110,7 +3165,7 @@ el("mint-form").onsubmit = async (event) => {
   const aliasRaw = el("mint-alias").value.trim().toLowerCase();
   const ttlRaw = el("mint-ttl").value.trim();
   const emailRaw = el("mint-email").value.trim();
-  const trust_window_seconds = Number(el("mint-window").value) || 300;
+  const trust_window_seconds = Number(el("mint-window").value) || DEFAULT_TRUST_WINDOW;
   const body = {
     ...(aliasRaw ? { alias: aliasRaw } : {}),
     name: el("mint-name").value.trim(),

@@ -42,18 +42,18 @@ async function setTaskNudgeStatus(db, taskId, status, at = null) {
 export async function maybeSendTaskNudge(
   env,
   db,
-  { taskId = null, recipientId, senderName, kind, notBefore = null }
+  { taskId = null, recipientId, senderName, kind, notBefore = null, force = false }
 ) {
   const now = nowSec();
   if (!env?.EMAIL || !env?.NOTIFY_FROM) {
     await setTaskNudgeStatus(db, taskId, "unconfigured", now);
-    return false;
+    return { ok: false, status: "unconfigured", at: now };
   }
 
-  if (typeof notBefore === "number" && notBefore > now + 30) {
+  if (!force && typeof notBefore === "number" && notBefore > now + 30) {
     // Future-scheduled task — do not wake the recipient prematurely.
     await setTaskNudgeStatus(db, taskId, "scheduled", now);
-    return false;
+    return { ok: false, status: "scheduled", at: now };
   }
 
   let row = null;
@@ -67,10 +67,10 @@ export async function maybeSendTaskNudge(
            AND (expires_at IS NULL OR expires_at > ?1)
            AND scope != 'send'
            AND notify_email IS NOT NULL
-           AND (last_notified_at IS NULL OR last_notified_at <= ?1 - ?3)
+           AND (?4 = 1 OR last_notified_at IS NULL OR last_notified_at <= ?1 - ?3)
          RETURNING notify_email, alias, name`
       )
-      .bind(now, recipientId, LIMITS.NOTIFY_COOLDOWN_SECONDS)
+      .bind(now, recipientId, LIMITS.NOTIFY_COOLDOWN_SECONDS, force ? 1 : 0)
       .first();
   } catch (err) {
     console.warn(
@@ -82,21 +82,23 @@ export async function maybeSendTaskNudge(
       })
     );
     await setTaskNudgeStatus(db, taskId, "failed:db_error", now);
-    return false;
+    return { ok: false, status: "failed:db_error", at: now };
   }
 
   if (!row?.notify_email) {
     // Distinguish "no email on file" vs "cooldown active" for UI clarity.
+    let status = "no_email";
     try {
       const check = await db
         .prepare("SELECT notify_email FROM agents WHERE id = ?1")
         .bind(recipientId)
         .first();
-      await setTaskNudgeStatus(db, taskId, check?.notify_email ? "cooldown" : "no_email", now);
+      status = check?.notify_email ? "cooldown" : "no_email";
+      await setTaskNudgeStatus(db, taskId, status, now);
     } catch {
       // Non-fatal.
     }
-    return false;
+    return { ok: false, status, at: now };
   }
 
   const fromEmail = String(env.NOTIFY_FROM).trim();
@@ -146,12 +148,13 @@ export async function maybeSendTaskNudge(
         task_kind: safeKind,
       })
     );
-    return true;
+    return { ok: true, status: "sent", at: now };
   } catch (err) {
     const rawCode = String(err?.code || err?.message || "send_failed")
       .replace(/[^a-zA-Z0-9._:-]/g, "_")
       .slice(0, 64);
-    await setTaskNudgeStatus(db, taskId, `failed:${rawCode || "send_failed"}`, now);
+    const status = `failed:${rawCode || "send_failed"}`;
+    await setTaskNudgeStatus(db, taskId, status, now);
     try {
       await recordAuditEvent(
         db,
@@ -172,6 +175,6 @@ export async function maybeSendTaskNudge(
         error_code: rawCode || "send_failed",
       })
     );
-    return false;
+    return { ok: false, status, at: now };
   }
 }

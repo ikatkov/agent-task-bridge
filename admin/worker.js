@@ -156,7 +156,7 @@ export default {
                 agent_name: ag ? ag.alias || ag.name : e.actor.slice(0, 8),
                 agent_state: ag?.state ?? "unknown",
                 agent_enrollment: ag?.enrollment ?? null,
-                window_seconds: ag?.trust_window_seconds ?? 300,
+                window_seconds: ag?.trust_window_seconds ?? 43200,
               };
             });
             return json({
@@ -460,6 +460,17 @@ export default {
           const cancelled = await adminCancelTask(env.DB, id, actor);
           if (!cancelled) return reject(409, "task_not_cancellable");
           return json({ task: cancelled }, 200);
+        }
+
+        case "/api/nudge-task": {
+          if (!trustGate) return reject(503, "trust_gate_unavailable");
+          const { id } = body;
+          if (Object.keys(body).length !== 1 || !isValidTaskId(id) || isValidActionId(id)) {
+            return reject(400, "invalid_request");
+          }
+          const res = await trustGate.nudgeTask(id);
+          if (!res.ok && res.status === "task_not_pending") return reject(409, "task_not_pending");
+          return json(res, 200);
         }
 
         case "/api/update-scope": {

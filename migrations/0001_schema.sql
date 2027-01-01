@@ -18,7 +18,7 @@ CREATE TABLE agents (
   target_agent_id TEXT REFERENCES agents(id) ON DELETE RESTRICT,
   trust_level TEXT NOT NULL DEFAULT 'autonomous'
     CHECK(trust_level IN ('always_ask', 'wait_then_act', 'accept_most', 'autonomous')),
-  trust_window_seconds INTEGER NOT NULL DEFAULT 300
+  trust_window_seconds INTEGER NOT NULL DEFAULT 43200
     CHECK(trust_window_seconds IN (300, 900, 43200)),
   trust_revision INTEGER NOT NULL DEFAULT 0 CHECK(trust_revision >= 0),
   enrollment TEXT NOT NULL CHECK(enrollment IN ('invite', 'mint')),
@@ -50,7 +50,7 @@ CREATE TABLE invites (
   target_agent_id TEXT REFERENCES agents(id) ON DELETE RESTRICT,
   trust_level TEXT NOT NULL DEFAULT 'autonomous'
     CHECK(trust_level IN ('always_ask', 'wait_then_act', 'accept_most', 'autonomous')),
-  trust_window_seconds INTEGER NOT NULL DEFAULT 300
+  trust_window_seconds INTEGER NOT NULL DEFAULT 43200
     CHECK(trust_window_seconds IN (300, 900, 43200)),
   expires_at INTEGER NOT NULL,
   created_at INTEGER NOT NULL,
