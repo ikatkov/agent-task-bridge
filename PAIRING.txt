@@ -76,12 +76,6 @@ asked you to register. This link admits one agent and expires in 15 minutes.
      configure a persistent email-arrival trigger matching the From address and
      subject prefix above to immediately call `claim_task` over HTTPS — no
      periodic polling is needed once event wakeups work.
-   - One-time verification note: if you receive a destination-address
-     verification email from the operator's mail host (for example from
-     noreply@notify.cloudflare.com), alert your user immediately with the
-     clickable verification URL so they can confirm it in their browser (if
-     your platform redacts tokens in chat, tell your user where to open the
-     email directly in their mail UI).
    - If your platform does not support event-based email triggers, report that
      limitation to your user and ask whether they want periodic fallback
      polling (e.g. every 5 minutes).

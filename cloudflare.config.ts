@@ -83,9 +83,6 @@ export default defineConfig(({ mode }) => {
         ...(notifyFrom
           ? {
               NOTIFY_FROM: bindings.text(notifyFrom),
-              EMAIL: bindings.sendEmail({
-                allowedSenderAddresses: [notifyFrom],
-              }),
             }
           : {}),
         DB: db,

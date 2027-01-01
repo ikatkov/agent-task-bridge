@@ -1,10 +1,11 @@
-// Shallow, zero-payload email wakeup nudges via Cloudflare Email Service.
+// Shallow, zero-payload email wakeup nudges via Resend HTTP API.
 // Never includes task payloads, results, or user-authored descriptions so
 // email nudges cannot become a data-exfiltration or phishing vector.
 
 import { LIMITS } from "./validation.js";
 import { recordAuditEvent } from "./db.js";
 
+const RESEND_API_URL = "https://api.resend.com/emails";
 const nowSec = () => Math.floor(Date.now() / 1000);
 
 function escapeHtml(text) {
@@ -13,6 +14,14 @@ function escapeHtml(text) {
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
     .replaceAll('"', "&quot;");
+}
+
+function sanitizeCode(raw) {
+  return (
+    String(raw || "send_failed")
+      .replace(/[^a-zA-Z0-9._:-]/g, "_")
+      .slice(0, 64) || "send_failed"
+  );
 }
 
 async function setTaskNudgeStatus(db, taskId, status, at = null) {
@@ -28,8 +37,8 @@ async function setTaskNudgeStatus(db, taskId, status, at = null) {
 }
 
 /**
- * Best-effort wakeup email when a task becomes immediately deliverable to
- * a recipient with `notify_email` on file.
+ * Best-effort wakeup email via Resend when a task becomes immediately deliverable
+ * to a recipient with `notify_email` on file.
  *
  * - Coalesces bursts via an atomic per-recipient D1 cooldown (`last_notified_at`).
  * - `claimTaskAtomic` clears `last_notified_at` when an inbox drains, so the
@@ -45,7 +54,9 @@ export async function maybeSendTaskNudge(
   { taskId = null, recipientId, senderName, kind, notBefore = null, force = false }
 ) {
   const now = nowSec();
-  if (!env?.EMAIL || !env?.NOTIFY_FROM) {
+  const apiKey = String(env?.RESEND_API_KEY || "").trim();
+  const fromEmail = String(env?.NOTIFY_FROM || "").trim();
+  if (!apiKey || !fromEmail) {
     await setTaskNudgeStatus(db, taskId, "unconfigured", now);
     return { ok: false, status: "unconfigured", at: now };
   }
@@ -101,7 +112,6 @@ export async function maybeSendTaskNudge(
     return { ok: false, status, at: now };
   }
 
-  const fromEmail = String(env.NOTIFY_FROM).trim();
   const base = String(env.BRIDGE_PUBLIC_BASE || "").trim().replace(/\/+$/, "");
   const mcpUrl = base ? `${base}/mcp` : "your configured AgentBus MCP endpoint";
   const safeSender = String(senderName || "agent");
@@ -118,13 +128,51 @@ export async function maybeSendTaskNudge(
     `<p>Fetch it via <code>claim_task</code> on <code>${escapeHtml(mcpUrl)}</code>.</p>`;
 
   try {
-    await env.EMAIL.send({
-      to: row.notify_email,
-      from: { email: fromEmail, name: "AgentBus" },
-      subject,
-      text,
-      html,
+    const res = await fetch(RESEND_API_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from: `AgentBus <${fromEmail}>`,
+        to: [row.notify_email],
+        subject,
+        text,
+        html,
+      }),
+      signal: AbortSignal.timeout(8000),
     });
+
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const errCode = sanitizeCode(data?.name || `http_${res.status}`);
+      const status = `failed:${errCode}`;
+      await setTaskNudgeStatus(db, taskId, status, now);
+      try {
+        await recordAuditEvent(
+          db,
+          { type: "system", label: "notify" },
+          "nudge.failed",
+          { type: "agent", id: recipientId, label: recipientLabel },
+          { task_id: taskId, sender: safeSender, kind: safeKind, error: errCode, http: res.status }
+        );
+      } catch {
+        // Non-fatal.
+      }
+      console.warn(
+        JSON.stringify({
+          level: "warn",
+          kind: "notify_email_failed",
+          task_id: taskId,
+          recipient_id: recipientId,
+          http: res.status,
+          error_code: errCode,
+        })
+      );
+      return { ok: false, status, at: now };
+    }
+
     await setTaskNudgeStatus(db, taskId, "sent", now);
     try {
       await recordAuditEvent(
@@ -150,10 +198,8 @@ export async function maybeSendTaskNudge(
     );
     return { ok: true, status: "sent", at: now };
   } catch (err) {
-    const rawCode = String(err?.code || err?.message || "send_failed")
-      .replace(/[^a-zA-Z0-9._:-]/g, "_")
-      .slice(0, 64);
-    const status = `failed:${rawCode || "send_failed"}`;
+    const errCode = sanitizeCode(err?.name || err?.message || "network_error");
+    const status = `failed:${errCode}`;
     await setTaskNudgeStatus(db, taskId, status, now);
     try {
       await recordAuditEvent(
@@ -161,7 +207,7 @@ export async function maybeSendTaskNudge(
         { type: "system", label: "notify" },
         "nudge.failed",
         { type: "agent", id: recipientId, label: recipientLabel },
-        { task_id: taskId, sender: safeSender, kind: safeKind, error: rawCode || "send_failed" }
+        { task_id: taskId, sender: safeSender, kind: safeKind, error: errCode }
       );
     } catch {
       // Non-fatal.
@@ -172,7 +218,7 @@ export async function maybeSendTaskNudge(
         kind: "notify_email_failed",
         task_id: taskId,
         recipient_id: recipientId,
-        error_code: rawCode || "send_failed",
+        error_code: errCode,
       })
     );
     return { ok: false, status, at: now };

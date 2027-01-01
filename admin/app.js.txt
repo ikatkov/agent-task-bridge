@@ -1018,7 +1018,7 @@ function makeNudgeBadge(t) {
   if (s.startsWith("failed:")) {
     const errCode = s.slice(7) || "error";
     const b = badge(`Wakeup email failed (${errCode})`, "warn");
-    b.title = `Cloudflare Email Service error: ${errCode}`;
+    b.title = `Email delivery error: ${errCode}`;
     return b;
   }
   if (s === "cooldown") {

@@ -421,15 +421,11 @@ if (Array.isArray(adminSecrets)) {
 
 const notifyFrom = (process.env.BRIDGE_NOTIFY_FROM || "").trim().toLowerCase();
 if (notifyFrom && notifyFrom.includes("@")) {
-  const sendingDomain = notifyFrom.split("@")[1];
-  const subdomains = runCf(["email-sending", "subdomains", "list", "-z", zoneId], { allowNotFound: true });
-  const matched = Array.isArray(subdomains)
-    ? subdomains.find((s) => String(s.name || "").toLowerCase() === sendingDomain && s.enabled)
-    : null;
-  if (matched) {
-    ok(`Cloudflare Email Sending enabled for '${sendingDomain}' (sender=${notifyFrom})`);
+  const apiSecrets = runCf(["workers", "secrets", "list", "--worker", API_WORKER], { allowNotFound: true });
+  if (Array.isArray(apiSecrets) && apiSecrets.some((s) => s.name === "RESEND_API_KEY")) {
+    ok(`Secret 'RESEND_API_KEY' is set on ${API_WORKER} (sender=${notifyFrom})`);
   } else {
-    warn(`Cloudflare Email Sending subdomain '${sendingDomain}' not enabled on zone '${BRIDGE_ZONE}' (wakeup emails from ${notifyFrom} will fail until enabled)`);
+    warn(`Secret 'RESEND_API_KEY' is NOT set on ${API_WORKER} (wakeup emails from ${notifyFrom} will stay unconfigured until set)`);
   }
 }
 

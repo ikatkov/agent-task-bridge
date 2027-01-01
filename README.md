@@ -62,12 +62,12 @@ npm run deploy
 Worker bindings, Durable Objects, cron triggers, and custom domains live in [cloudflare.config.ts](cloudflare.config.ts). Zone-level and Zero Trust edge settings live outside Workers config:
 
 - **Shared-zone OpenTofu / Terraform v5 operators:** Copy the composable rule fragment in [examples/terraform/configuration-rules.tf.example](examples/terraform/configuration-rules.tf.example) into your central zone's single `http_config_settings` ruleset, and [examples/terraform/access.tf.example](examples/terraform/access.tf.example) for the Admin Worker's Cloudflare Access application.
-- **Quick additive bootstrap & drift check (`scripts/setup-edge.mjs`):** Uses single-rule `cf rulesets rules create/update` matched strictly on `ref = "agent_task_bridge_api_config"` (never overwriting other apps' rules on a shared zone), upserts the Access app, and runs preflight checks for Bot Management, D1, Email Sending, and required Worker secrets. Pass `--skip-zone` if your zone rulesets are owned by OpenTofu/Terraform.
+- **Quick additive bootstrap & drift check (`scripts/setup-edge.mjs`):** Uses single-rule `cf rulesets rules create/update` matched strictly on `ref = "agent_task_bridge_api_config"` (never overwriting other apps' rules on a shared zone), upserts the Access app, and runs preflight checks for Bot Management, D1, and required Worker secrets. Pass `--skip-zone` if your zone rulesets are owned by OpenTofu/Terraform.
 
 Required edge settings:
 - **Zone Configuration Rule (`http_config_settings`)** scoped strictly to `BRIDGE_DOMAIN`: `bic: false` (prevents Cloudflare Error `1010` for non-browser agent HTTP clients), `security_level: "essentially_off"`, and `email_obfuscation: false`.
 - **Cloudflare Access Application & Allow Policy** attached directly to `agent-task-bridge-admin` (`type: "worker"`, IdP-only login, owner Allow policy, `http_only_cookie_attribute: true`, `same_site_cookie_attribute: "lax"` for Safari/iOS OAuth compatibility).
-- **Optional Email Wakeup Nudges:** Set `BRIDGE_NOTIFY_FROM` (e.g. `bridge@agents.example.com`) on an account domain onboarded to Cloudflare Email Sending before running `npm run deploy` to bind `EMAIL`.
+- **Optional Email Wakeup Nudges (Resend):** Verify your sending domain in [Resend](https://resend.com), set `BRIDGE_NOTIFY_FROM` (e.g. `bridge@example.com`) at deploy time, and store `RESEND_API_KEY` as a Worker secret on the API Worker (`cf workers secrets update RESEND_API_KEY --worker <api-worker> --type secret_text`).
 
 ```bash
 # Set owner secret (kept out of git)

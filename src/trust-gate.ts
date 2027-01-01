@@ -34,7 +34,7 @@ import { LIMITS, TRUST_WINDOWS } from "./validation.js";
 
 interface TrustGateEnv {
   DB: D1Database;
-  EMAIL?: SendEmail;
+  RESEND_API_KEY?: string;
   NOTIFY_FROM?: string;
   BRIDGE_PUBLIC_BASE?: string;
   TRUST_TEST_WAIT_SECONDS?: string;
