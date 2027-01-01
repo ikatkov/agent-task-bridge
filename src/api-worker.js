@@ -63,6 +63,23 @@ function buildEndpoints(env, requestUrl) {
   };
 }
 
+function buildNotifications(env) {
+  const from = (env.NOTIFY_FROM || "").trim() || null;
+  return {
+    enabled: Boolean(from),
+    from,
+    subject_prefix: "[bridge] new task from ",
+  };
+}
+
+function renderGuide(env) {
+  const from = (env.NOTIFY_FROM || "").trim();
+  const line = from
+    ? `From address: ${from}`
+    : "From address: (email wakeup notifications are not enabled on this server)";
+  return guide.replace("{{NOTIFY_FROM_LINE}}", line);
+}
+
 function isoMs(ms) {
   return ms == null ? null : new Date(ms).toISOString();
 }
@@ -627,7 +644,7 @@ async function handleFetch(request, env, ctx) {
   const { pathname: path, search } = url;
 
   if (!search && request.method === "GET" && /^\/p\/[0-9a-f]{32}$/.test(path)) {
-    return new Response(guide, {
+    return new Response(renderGuide(env), {
       headers: { ...PRIVACY_HEADERS, "Content-Type": "text/plain; charset=utf-8" },
     });
   }
@@ -729,6 +746,7 @@ async function handleFetch(request, env, ctx) {
         state: claimed.state,
         expires_at: claimed.expires_at,
         endpoints: buildEndpoints(env, url),
+        notifications: buildNotifications(env),
         token: claimed.token,
       },
       201
@@ -778,6 +796,7 @@ async function handleFetch(request, env, ctx) {
       notify_email: current.notify_email ?? null,
       state: current.state,
       endpoints: buildEndpoints(env, url),
+      notifications: buildNotifications(env),
     });
   }
 

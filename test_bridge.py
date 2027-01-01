@@ -353,6 +353,7 @@ def test_core_lifecycle_and_uuid_identity():
             for ident in (inv["id"], secrets.token_hex(16)):
                 code, hdrs, body = http_req(h.api_base + "/p/" + ident)
                 assert code == 200 and "AgentBus | Private invitation" in body
+                assert "{{NOTIFY_FROM_LINE}}" not in body and "From address:" in body
                 assert hdrs.get("Cache-Control") == "no-store"
                 assert hdrs.get("Referrer-Policy") == "no-referrer"
 
@@ -567,6 +568,7 @@ def test_core_lifecycle_and_uuid_identity():
             )
             assert dot_act["alias"] == "dot" and dot_act["notify_email"] == "dot.agent@example.com", dot_act
             assert dot_act["endpoints"]["mcp"].endswith("/mcp") and dot_act["endpoints"]["unregister"].endswith("/unregister")
+            assert dot_act["notifications"]["subject_prefix"] == "[bridge] new task from ", dot_act
 
             # find_agents must NEVER leak notify_email!
             found, is_err = h.mcp_call(codex_token, "find_agents", query="dot")
