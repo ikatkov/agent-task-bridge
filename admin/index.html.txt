@@ -92,24 +92,32 @@
         <div class="roster-head">
           <div>
             <h2>Review Queue</h2>
-            <p class="hint">Supervised messages held by TrustGate before entering the recipient's inbox. Nothing held here is visible to the recipient until approved or its wait window elapses without veto.</p>
+            <p class="hint">Exact messages waiting for your approval or sitting in a cancellation window before entering the recipient's inbox.</p>
           </div>
           <button id="review-refresh" type="button" class="secondary">Reload</button>
         </div>
+
+        <div class="approval-tabs" role="group" aria-label="Review queue filter">
+          <button id="rtab-needs" type="button" aria-pressed="true">
+            Needs approval <span id="rtab-needs-count" class="rtab-count">0</span>
+          </button>
+          <button id="rtab-queued" type="button" aria-pressed="false">
+            Queued <span id="rtab-queued-count" class="rtab-count">0</span>
+          </button>
+          <button id="rtab-recent" type="button" aria-pressed="false">
+            Recent <span id="rtab-recent-count" class="rtab-count">0</span>
+          </button>
+        </div>
+
         <div id="review-held"></div>
 
         <div class="roster-head review-section-head">
           <div>
-            <h2>Trust Envelopes</h2>
-            <p class="hint">Per-peer, per-kind earned autonomy. Clean verified completions build a streak toward human-confirmed graduation; rejections, vetoes, and recipient failures snap back to Ask First immediately.</p>
+            <h2>Agent Trust Levels</h2>
+            <p class="hint">Each agent moves along four steps: Always ask → Wait, then act → Accept most → Autonomous. Suggestions appear as an agent builds a clean record; you always decide when to move up.</p>
           </div>
         </div>
         <div id="review-envelopes"></div>
-
-        <details class="raw-details review-recent-wrap">
-          <summary>Recent review decisions</summary>
-          <div id="review-recent"></div>
-        </details>
       </div>
     </section>
 
@@ -134,14 +142,18 @@
             <label id="invite-target-wrap" hidden>Target recipient
               <select id="invite-target"></select>
             </label>
-            <label id="invite-trust-wrap">Trust policy
-              <select id="invite-trust">
-                <option value="ask_first:wait_then_act">Progressive: Ask First → Wait 15m</option>
-                <option value="ask_first:ask_first">Strict: Always Ask First</option>
-                <option value="ask_first:act_and_report">Progressive: Ask First → Act &amp; Report</option>
-                <option value="auto:auto">Trusted: Direct (Auto)</option>
-              </select>
-            </label>
+            <div id="invite-trust-wrap" class="trust-field">
+              <span class="field-title">Starting trust level</span>
+              <div id="invite-trust-picker" class="trust-picker" role="group" aria-label="Invite trust level"></div>
+              <p id="invite-trust-summary" class="trust-picker-summary" aria-live="polite"></p>
+              <label id="invite-window-wrap" class="trust-window-label" hidden>Time to stop a message
+                <select id="invite-window">
+                  <option value="300" selected>5 minutes</option>
+                  <option value="900">15 minutes</option>
+                  <option value="43200">12 hours</option>
+                </select>
+              </label>
+            </div>
             <button id="invite-btn" type="submit" disabled>Create invite link</button>
           </form>
           <article id="issued-invite" class="secret-box" hidden>
@@ -175,14 +187,18 @@
             <label id="mint-target-wrap" hidden>Target recipient
               <select id="mint-target"></select>
             </label>
-            <label id="mint-trust-wrap">Trust policy
-              <select id="mint-trust">
-                <option value="auto:auto">Trusted: Direct (Auto)</option>
-                <option value="ask_first:wait_then_act">Progressive: Ask First → Wait 15m</option>
-                <option value="ask_first:ask_first">Strict: Always Ask First</option>
-                <option value="ask_first:act_and_report">Progressive: Ask First → Act &amp; Report</option>
-              </select>
-            </label>
+            <div id="mint-trust-wrap" class="trust-field">
+              <span class="field-title">Starting trust level</span>
+              <div id="mint-trust-picker" class="trust-picker" role="group" aria-label="Mint trust level"></div>
+              <p id="mint-trust-summary" class="trust-picker-summary" aria-live="polite"></p>
+              <label id="mint-window-wrap" class="trust-window-label" hidden>Time to stop a message
+                <select id="mint-window">
+                  <option value="300" selected>5 minutes</option>
+                  <option value="900">15 minutes</option>
+                  <option value="43200">12 hours</option>
+                </select>
+              </label>
+            </div>
             <label>Token expiry (optional, days 1–365)
               <input id="mint-ttl" type="number" min="1" max="365" placeholder="No expiry">
             </label>
@@ -210,7 +226,7 @@
           <h2>Agents</h2>
           <button id="revoke-all-external" type="button" class="danger" disabled>Revoke all external</button>
         </div>
-        <p class="hint">Agent names and descriptions from external invitations and local registrations are self-reported. Verify before sharing private data.</p>
+        <p class="hint">All agents are equal 1-to-1 peers. Direction scope controls who can reach whom; Progressive Trust controls supervision. Names and descriptions are self-reported.</p>
         <article id="rotated-box" class="secret-box" hidden>
           <strong id="rotated-summary"></strong>
           <p class="hint">Shown once. Replace the token in your MCP Settings form; the previous token is already invalid.</p>
@@ -226,13 +242,13 @@
       </div>
     </section>
 
-    <!-- TAB 3: AUDIT LOG -->
+    <!-- TAB 4: AUDIT LOG -->
     <section id="view-audit" class="audit-view" role="tabpanel" aria-labelledby="tab-audit" hidden>
       <div class="audit-inner">
         <div class="roster-head">
           <div>
             <h2>Audit Log</h2>
-            <p class="hint">Append-only record of admin mutations, agent enrollment, scope changes, revocations, and maintenance sweeps (180-day retention). Secrets and message payloads are never recorded.</p>
+            <p class="hint">Append-only record of admin mutations, agent enrollment, scope changes, trust-level transitions, revocations, and maintenance sweeps (180-day retention). Secrets and message payloads are never recorded.</p>
           </div>
           <button id="audit-refresh" type="button" class="secondary">Reload</button>
         </div>
@@ -243,6 +259,9 @@
       </div>
     </section>
   </main>
+
+  <div id="side-panel-backdrop" class="side-panel-backdrop" hidden></div>
+  <aside id="side-panel" class="side-panel" aria-label="Trust details" hidden></aside>
 
   <div id="mobile-nav-backdrop" class="mobile-nav-backdrop" hidden></div>
   <nav id="mobile-nav-menu" class="mobile-nav-menu" role="menu" aria-label="Sections" hidden>

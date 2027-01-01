@@ -1,4 +1,12 @@
-import type { Action, ActionStatus, Grant, TrustEnvelope, TrustStore } from './types.ts'
+import { normalizeRung } from './policy.ts'
+import {
+  DEFAULT_WAIT_WINDOW_MS,
+  type Action,
+  type ActionStatus,
+  type Grant,
+  type TrustEnvelope,
+  type TrustStore,
+} from './types.ts'
 
 export interface SqlCursorLike {
   toArray(): Record<string, unknown>[]
@@ -14,8 +22,55 @@ export interface ExternalGrantResolver {
   listGrants?(tenant?: string): Promise<Grant[]>
 }
 
+function hydrateEnvelope(raw: TrustEnvelope): TrustEnvelope {
+  const currentRung = normalizeRung(raw.currentRung, 'always_ask')
+  return {
+    ...raw,
+    currentRung,
+    waitWindowMs: typeof raw.waitWindowMs === 'number' && raw.waitWindowMs > 0 ? raw.waitWindowMs : DEFAULT_WAIT_WINDOW_MS,
+    revision: typeof raw.revision === 'number' ? raw.revision : 0,
+    recordStartedAt: typeof raw.recordStartedAt === 'number' ? raw.recordStartedAt : raw.createdAt,
+    suspendedFromRung: raw.suspendedFromRung ? normalizeRung(raw.suspendedFromRung) : null,
+    promotionCandidate: raw.promotionCandidate
+      ? {
+          ...raw.promotionCandidate,
+          nextRung: normalizeRung(raw.promotionCandidate.nextRung),
+          reasons: Array.isArray(raw.promotionCandidate.reasons) ? raw.promotionCandidate.reasons : [],
+        }
+      : null,
+    restoreCandidate: raw.restoreCandidate
+      ? {
+          ...raw.restoreCandidate,
+          targetRung: normalizeRung(raw.restoreCandidate.targetRung),
+        }
+      : null,
+  }
+}
+
+function hydrateAction(raw: Action): Action {
+  const supervisionRung =
+    raw.supervisionRung === 'forbid' ? 'forbid' : normalizeRung(raw.supervisionRung, 'always_ask')
+  const spec = raw.spec
+    ? {
+        ...raw.spec,
+        patternKey: raw.spec.patternKey || raw.spec.scopeKey || raw.spec.ruleId,
+      }
+    : raw.spec
+  return {
+    ...raw,
+    supervisionRung,
+    spec,
+    approvalSource: raw.approvalSource ?? (raw.approvedBy ? 'human' : null),
+    releasedBy: raw.releasedBy ?? null,
+    releasedAt: raw.releasedAt ?? null,
+    decisionBasis: raw.decisionBasis ?? null,
+    shouldHaveAsked: raw.shouldHaveAsked ?? null,
+    objectedAt: raw.objectedAt ?? null,
+  }
+}
+
 // Generic SQLite-backed TrustStore compatible with Cloudflare Durable Object `ctx.storage.sql`.
-// Optionally delegates grant lookups to an external source of truth (e.g., an app's D1 agents table)
+// Optionally delegates grant lookups to an external source of truth (e.g., an app's D1 table)
 // so credentials are never duplicated or stored in plaintext.
 export class SqlTrustStore implements TrustStore {
   private readonly sql: SqlStorageLike
@@ -123,7 +178,7 @@ export class SqlTrustStore implements TrustStore {
 
   async getEnvelope(id: string): Promise<TrustEnvelope | undefined> {
     const rows = this.sql.exec('SELECT data FROM trust_envelopes WHERE id = ?', id).toArray()
-    return rows[0] ? (JSON.parse(String(rows[0].data)) as TrustEnvelope) : undefined
+    return rows[0] ? hydrateEnvelope(JSON.parse(String(rows[0].data)) as TrustEnvelope) : undefined
   }
 
   async saveEnvelope(envelope: TrustEnvelope): Promise<void> {
@@ -144,12 +199,12 @@ export class SqlTrustStore implements TrustStore {
           .exec('SELECT data FROM trust_envelopes WHERE tenant = ? ORDER BY updated_at DESC', tenant)
           .toArray()
       : this.sql.exec('SELECT data FROM trust_envelopes ORDER BY updated_at DESC').toArray()
-    return rows.map((r) => JSON.parse(String(r.data)) as TrustEnvelope)
+    return rows.map((r) => hydrateEnvelope(JSON.parse(String(r.data)) as TrustEnvelope))
   }
 
   async getAction(id: string): Promise<Action | undefined> {
     const rows = this.sql.exec('SELECT data FROM trust_actions WHERE id = ?', id).toArray()
-    return rows[0] ? (JSON.parse(String(rows[0].data)) as Action) : undefined
+    return rows[0] ? hydrateAction(JSON.parse(String(rows[0].data)) as Action) : undefined
   }
 
   async findActionByProposalKey(
@@ -167,7 +222,7 @@ export class SqlTrustStore implements TrustStore {
         proposalKey,
       )
       .toArray()
-    return rows[0] ? (JSON.parse(String(rows[0].data)) as Action) : undefined
+    return rows[0] ? hydrateAction(JSON.parse(String(rows[0].data)) as Action) : undefined
   }
 
   async saveAction(action: Action): Promise<void> {
@@ -215,6 +270,6 @@ export class SqlTrustStore implements TrustStore {
     const rows = this.sql
       .exec(`SELECT data FROM trust_actions ${where} ORDER BY created_at DESC, id DESC`, ...binds)
       .toArray()
-    return rows.map((r) => JSON.parse(String(r.data)) as Action)
+    return rows.map((r) => hydrateAction(JSON.parse(String(r.data)) as Action))
   }
 }

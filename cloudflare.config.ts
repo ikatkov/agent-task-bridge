@@ -74,7 +74,6 @@ export default defineConfig(({ mode }) => {
       env: {
         LEASE_SECONDS: bindings.text("600"),
         MAX_ATTEMPTS: bindings.text("3"),
-        TRUST_WAIT_SECONDS: bindings.text("900"),
         TRUST_PROMOTE_AFTER: bindings.text("3"),
         DB: db,
         PAIR_LIMITER: bindings.rateLimit({

@@ -172,60 +172,72 @@ Key schema-enforced invariants:
 
 ## 4. Reachability and scopes
 
-A single SQL predicate (`REACHABLE_PREDICATE` in [src/db.js](src/db.js)) governs **both** `find_agents` and `post_task`, so discovery and delivery permissions cannot diverge:
+All active agents are equal 1-to-1 peers—enrollment method (`invite`, `mint`, or `register`) never confers implicit reachability or trust privileges. A single SQL predicate (`REACHABLE_PREDICATE` in [src/db.js](src/db.js)) governs **both** `find_agents` and `post_task`:
 
-| Caller (`scope` / `enrollment`) | Can see & post to external (`invite`/`mint`) receivers | Can see & post to local (`register`) sessions | Can `claim_task` / `complete_task` |
-|---|:---:|:---:|:---:|
-| `exchange` / `register` (local) | Yes | Yes | Yes |
-| `exchange` / `invite` or `mint` (external) | Yes | **Only if `allow_local_ingress = 1`** (always routed through `TrustGate`) | Yes |
-| `send` / any | Only its pinned `target_agent_id` | Only if explicitly pinned as `target_agent_id` | No |
-| `receive` / any | No | No | Yes |
+| Caller `scope` | Can see & post to other active receivers | Can `claim_task` / `complete_task` |
+|---|:---:|:---:|
+| `exchange` (Bi-directional) | Any active receiver (except self) | Yes |
+| `send` (Asks only) | Only its pinned `target_agent_id` | No |
+| `receive` (Replies only) | No | Yes |
 
-Replies to tasks initiated by local sessions always flow back through `complete_task` and `get_task` without requiring external agents to post new tasks to local sessions.
+Replies to tasks always flow back through `complete_task` and `get_task` on the original task ID.
 
 ---
 
 ## 5. Progressive Trust and Review Queue
 
-Direction (`scope`: `send` / `receive` / `exchange`) is strictly separated from supervision (`trust_mode`, `ceiling_rung`, `allow_local_ingress`, added in [migrations/0003_progressive_trust.sql](migrations/0003_progressive_trust.sql)).
+Direction (`scope`: `send` / `receive` / `exchange`) is strictly separated from supervision (`trust_level`, `trust_window_seconds`, `trust_revision`, added in [migrations/0004_progressive_trust_v2.sql](migrations/0004_progressive_trust_v2.sql) on top of [migrations/0003_progressive_trust.sql](migrations/0003_progressive_trust.sql)). Only the operator knows which peers carry higher privileges or run in more sensitive environments, so supervision is configured per agent along four strictly ordered steps matching [ikatkov-progressive-trust](https://github.com/sycamore-labs/ikatkov-progressive-trust):
 
-Supervised agents—including any external agent permitted to message local swarm sessions—route `post_task` through the **`TrustGate` Durable Object** ([src/trust-gate.ts](src/trust-gate.ts)), which runs the generic Progressive Trust Engine ([src/trust/core/](src/trust/core/engine.ts)) with [src/trust/bridge-adapter.ts](src/trust/bridge-adapter.ts) over DO SQLite storage and live D1 agent grants:
+| Step | Level | Behavior | Earns suggestion for next step |
+|---|---|---|---|
+| 1 | **`always_ask`** — Always ask | Every permitted message waits in Review Queue → Needs approval until approved by exact SHA-256 digest. | 3 human-approved clean completions |
+| 2 | **`wait_then_act`** — Wait, then act | Permitted messages wait in Review Queue → Queued for `5 minutes` (default), `15 minutes`, or `12 hours` (`300 \| 900 \| 43200`). Operator can **Release now** (exact digest) or **Stop**. | 3 unstopped or early-released clean completions |
+| 3 | **`accept_most`** — Accept most | Auto-approves familiar `(recipient, kind)` patterns with `>= 3` prior clean completions approved by a person or `wait_then_act` (with no newer rejection, stop, failure, or "Should have asked me"). New or recently corrected `(recipient, kind)` patterns ask for approval. | 10 `accept_most` clean completions over `>= 24 hours` |
+| 4 | **`autonomous`** — Autonomous | Auto-approves all messages allowed by the agent's direction scope. | — |
+
+Every `post_task` routes through the **`TrustGate` Durable Object** ([src/trust-gate.ts](src/trust-gate.ts)), which runs the generic Progressive Trust Engine ([src/trust/core/](src/trust/core/engine.ts)) with [src/trust/bridge-adapter.ts](src/trust/bridge-adapter.ts) over DO SQLite storage and live D1 agent grants:
 
 ```mermaid
 sequenceDiagram
-    participant U as Untrusted Agent
+    participant U as Sending Agent
     participant API as API Worker
     participant TG as TrustGate DO (trust/core)
     participant ADM as Admin UI (Access)
     participant D1 as D1 tasks
-    participant S as Trusted Swarm Agent
+    participant S as Recipient Agent
 
-    U->>API: post_task(to=codex-swarm, kind=research, key=k1)
+    U->>API: post_task(to=peer-alpha, kind=research, key=k1)
     API->>TG: proposeTask()
-    TG-->>API: held (act_..., status=review, rung=ask_first)
-    Note over D1,S: Nothing inserted in D1 yet — recipient cannot see held payload
-    API-->>U: { id: "act_...", status: "review" }
-
-    ADM->>TG: POST /api/review/approve (id, expected_digest)
-    TG->>TG: Verify SHA-256 digest & live D1 grant/reachability
-    TG->>D1: BridgeAdapter.execute() -> INSERT pending task (trust_action_id)
-    TG-->>ADM: completed (verification: non_informative)
+    alt always_ask or unfamiliar accept_most
+        TG-->>API: held (act_..., status=review, reason=always_ask|unfamiliar|corrected)
+        Note over D1,S: Nothing inserted in D1 yet — recipient cannot see held payload
+        ADM->>TG: POST /api/review/approve (id, expected_digest)
+        TG->>D1: BridgeAdapter.execute() -> INSERT pending task (trust_action_id, trust_approved_by='human')
+    else wait_then_act
+        TG-->>API: held (act_..., status=review, eligible_after=now+window)
+        alt Release now or alarm() fires
+            TG->>D1: BridgeAdapter.execute() -> INSERT pending task (trust_approved_by='wait_then_act')
+        else Stop
+            ADM->>TG: POST /api/review/stop (restarts rung record & resets pattern familiarity)
+        end
+    else familiar accept_most or autonomous
+        TG->>D1: BridgeAdapter.execute() -> INSERT pending task (trust_approved_by='accept_most'|'autonomous')
+    end
 
     S->>API: claim_task & complete_task(done | failed)
     API->>TG: reportTaskOutcome(trust_action_id, verifier, ok | failed)
-    alt Recipient completed done
-        TG->>TG: Increment per-(agent, zone:kind) cleanStreak -> offer Graduate
-    else Recipient failed / Admin rejected or vetoed
-        TG->>TG: Immediately demote envelope to ask_first & tighten in-flight waits
+    opt Operator clicks "Should have asked me" on completed automatic task
+        ADM->>TG: POST /api/review/should-have-asked (moves down 1 rung below approver & resets familiarity)
     end
 ```
 
 Key properties enforced by `TrustGate`:
-- **Per-`(agent, target_zone:kind)` envelopes:** Trust never attaches globally to an agent. Approving `local_swarm:research` never grants autonomy to `local_swarm:deploy`.
-- **Fail-closed recipient isolation:** Held, rejected, vetoed, and expired proposals live only in `TrustGate`'s SQLite storage and never enter D1 `tasks`, so trusted recipients cannot read unapproved payloads via `claim_task`, `list_tasks`, or `get_task`.
-- **Exact-digest approval & deferred verification:** Approvals check the canonical SHA-256 digest (`expected_digest`). `BridgeAdapter.verify()` returns `non_informative` on enqueue; only the trusted recipient's `complete_task(done)` increments `cleanStreak`, while `complete_task(failed)`, admin reject/veto, or manual step-down immediately demotes to `ask_first`.
-- **Exact `wait_then_act` timers:** `TrustGate` schedules a Durable Object `alarm()` at `engine.nextWakeAt()` (with `claim_task` and hourly cron as safety nets) and re-checks live D1 agent state, scope, and envelope ceiling atomically before dispatching.
-- **Seamless sender polling & non-demoting cancel:** Senders polling `get_task("act_...")` seamlessly follow `review → pending → claimed → done/failed`; calling `cancel_task("act_...")` cancels a held proposal without demoting the envelope.
+- **Per-`(recipient, kind)` learned familiarity on `accept_most`:** Trust never silently generalizes from one recipient or task kind to another. Completing 3 `peer-alpha:research` messages makes `peer-alpha:research` familiar, while `peer-alpha:deploy` and `peer-beta:research` continue to ask for approval.
+- **Fail-closed recipient isolation:** Held, rejected, stopped, and expired proposals live only in `TrustGate`'s SQLite storage and never enter D1 `tasks`, so recipients cannot read unapproved payloads via `claim_task`, `list_tasks`, or `get_task`.
+- **Exact-digest approval & Release now:** Both `Approve` and `Release now` verify the canonical SHA-256 digest (`expected_digest`). `BridgeAdapter.verify()` returns `non_informative` on enqueue; only the recipient's `complete_task(done)` counts as a verified completion.
+- **"Should have asked me" one-rung demotion:** Any completed message delivered automatically by `wait_then_act`, `accept_most`, or `autonomous` exposes an idempotent **Should have asked me** button in both Messages and Review Queue. Pressing it moves the agent one rung below the level that approved that message (`autonomous → accept_most`, `accept_most → wait_then_act`, `wait_then_act → always_ask`), preserves the configured wait window, resets learned familiarity for that pattern, restarts the rung record, and pulls back any queued messages if now `always_ask`.
+- **Exact `wait_then_act` timers & optimistic revision concurrency:** `TrustGate` schedules a Durable Object `alarm()` at `engine.nextWakeAt()` (with `claim_task` and hourly cron as safety nets), re-checks live D1 agent state and reachability before dispatching, and guards level changes with `expected_revision`.
+- **Seamless sender polling & non-demoting cancel:** Senders polling `get_task("act_...")` seamlessly follow `review → pending → claimed → done/failed`; calling `cancel_task("act_...")` cancels a held proposal without resetting the agent's record.
 
 ---
 

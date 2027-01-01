@@ -5,13 +5,12 @@
 import { LIMITS, randomHex, sha256Hex } from "./validation.js";
 
 // Single reachability predicate shared identically by find_agents and post_task:
+// All active agents are equal 1-to-1 peers; scope governs direction, TrustGate governs supervision.
 // - Recipient must be active, unexpired, and able to receive (scope != 'send').
 // - Caller cannot target itself.
 // - Receive-only callers match nothing.
 // - Send-only callers match only their pinned target_agent_id.
-// - Exchange callers: local ('register') agents can reach all active receivers;
-//   external ('invite'/'mint') agents can only reach external receivers UNLESS
-//   explicitly granted allow_local_ingress = 1 (which routes through TrustGate).
+// - Exchange callers can reach any active receiver.
 export const REACHABLE_PREDICATE = `
   r.state = 'active'
   AND (r.expires_at IS NULL OR r.expires_at > ?1)
@@ -19,10 +18,7 @@ export const REACHABLE_PREDICATE = `
   AND r.id != ?2
   AND (
     (?3 = 'send' AND r.id = ?4)
-    OR (
-      ?3 = 'exchange'
-      AND (?5 = 'register' OR r.enrollment != 'register' OR ?6 = 1)
-    )
+    OR ?3 = 'exchange'
   )
 `;
 
@@ -491,7 +487,7 @@ export async function authenticateAgent(db, token, { allowPending = false } = {}
     .prepare(
       `SELECT a.id, a.invite_id, a.name, a.description, a.scope, a.target_agent_id,
               t.name AS target_name, a.enrollment, a.state, a.expires_at, a.created_at, a.last_seen_at,
-              a.trust_mode, a.ceiling_rung, a.allow_local_ingress
+              a.trust_level, a.trust_window_seconds, a.trust_revision
        FROM agents a
        LEFT JOIN agents t ON t.id = a.target_agent_id
        WHERE a.token_hash = ?1
@@ -518,7 +514,7 @@ export async function touchLastSeen(db, agent) {
 
 export async function createInvite(
   db,
-  { scope, targetAgentId = null, trustMode = "auto", ceilingRung = "auto", allowLocalIngress = 0 },
+  { scope, targetAgentId = null, trustLevel = "autonomous", trustWindowSeconds = 300 },
   actor
 ) {
   const a = requireActor(actor);
@@ -533,9 +529,9 @@ export async function createInvite(
     db
       .prepare(
         `INSERT INTO invites (
-           id, secret_hash, scope, target_agent_id, trust_mode, ceiling_rung, allow_local_ingress, expires_at, created_at
+           id, secret_hash, scope, target_agent_id, trust_level, trust_window_seconds, expires_at, created_at
          )
-         SELECT ?1, ?2, ?3, ?4, ?8, ?9, ?10, ?5, ?6
+         SELECT ?1, ?2, ?3, ?4, ?8, ?9, ?5, ?6
          WHERE (SELECT count(*) FROM invites WHERE expires_at > ?6) < ?7
            AND (
              ?3 != 'send'
@@ -546,17 +542,17 @@ export async function createInvite(
                  AND t.scope != 'send'
              )
            )
-         RETURNING id, scope, target_agent_id, trust_mode, ceiling_rung, allow_local_ingress, expires_at, created_at`
+         RETURNING id, scope, target_agent_id, trust_level, trust_window_seconds, expires_at, created_at`
       )
-      .bind(id, secretHash, scope, targetAgentId, expiresAt, now, LIMITS.MAX_INVITES, trustMode, ceilingRung, allowLocalIngress),
+      .bind(id, secretHash, scope, targetAgentId, expiresAt, now, LIMITS.MAX_INVITES, trustLevel, trustWindowSeconds),
     db
       .prepare(
         `INSERT INTO audit_log (at, actor_type, actor_id, actor_label, event, subject_type, subject_id, detail)
          SELECT ?1, ?2, ?3, ?4, 'invite.created', 'invite', ?5,
-           json_object('scope', ?6, 'target_id', ?7, 'trust_mode', ?8, 'ceiling_rung', ?9, 'allow_local_ingress', ?10)
+           json_object('scope', ?6, 'target_id', ?7, 'trust_level', ?8, 'trust_window_seconds', ?9)
          WHERE EXISTS (SELECT 1 FROM invites WHERE id = ?5)`
       )
-      .bind(now, a.type, a.id, a.label, id, scope, targetAgentId, trustMode, ceilingRung, allowLocalIngress),
+      .bind(now, a.type, a.id, a.label, id, scope, targetAgentId, trustLevel, trustWindowSeconds),
   ]);
 
   const inserted = insertRes.results?.[0];
@@ -564,9 +560,8 @@ export async function createInvite(
   logAuditMirror("invite.created", a, { type: "invite", id }, {
     scope,
     target_id: targetAgentId,
-    trust_mode: trustMode,
-    ceiling_rung: ceilingRung,
-    allow_local_ingress: allowLocalIngress,
+    trust_level: trustLevel,
+    trust_window_seconds: trustWindowSeconds,
   });
   return { ...inserted, secret };
 }
@@ -619,12 +614,12 @@ export async function claimInvite(db, { inviteId, secretHash, name, description 
       .prepare(
         `INSERT INTO agents (
            id, invite_id, name, description, scope, target_agent_id,
-           trust_mode, ceiling_rung, allow_local_ingress,
+           trust_level, trust_window_seconds,
            enrollment, state, token_hash, expires_at, created_at
          )
          SELECT
            ?1, i.id, ?2, ?3, i.scope, i.target_agent_id,
-           i.trust_mode, i.ceiling_rung, i.allow_local_ingress,
+           i.trust_level, i.trust_window_seconds,
            'invite', 'pending', ?4, i.expires_at, ?5
          FROM invites i
          LEFT JOIN agents t ON t.id = i.target_agent_id
@@ -644,7 +639,7 @@ export async function claimInvite(db, { inviteId, secretHash, name, description 
                )
            ) < ?8
          ON CONFLICT DO NOTHING
-         RETURNING id, invite_id, name, description, scope, target_agent_id, trust_mode, ceiling_rung, allow_local_ingress, enrollment, state, expires_at, created_at`
+         RETURNING id, invite_id, name, description, scope, target_agent_id, trust_level, trust_window_seconds, enrollment, state, expires_at, created_at`
       )
       .bind(agentId, name, description, tokenHash, now, inviteId, secretHash, LIMITS.MAX_EXTERNAL_AGENTS),
     db
@@ -769,9 +764,8 @@ export async function mintAgent(
     scope,
     targetAgentId = null,
     ttlSeconds = null,
-    trustMode = "auto",
-    ceilingRung = "auto",
-    allowLocalIngress = 0,
+    trustLevel = "autonomous",
+    trustWindowSeconds = 300,
   },
   actor
 ) {
@@ -788,10 +782,10 @@ export async function mintAgent(
       .prepare(
         `INSERT INTO agents (
            id, name, description, scope, target_agent_id,
-           trust_mode, ceiling_rung, allow_local_ingress,
+           trust_level, trust_window_seconds,
            enrollment, state, token_hash, expires_at, created_at
          )
-         SELECT ?1, ?2, ?3, ?4, ?5, ?10, ?11, ?12, 'mint', 'active', ?6, ?7, ?8
+         SELECT ?1, ?2, ?3, ?4, ?5, ?10, ?11, 'mint', 'active', ?6, ?7, ?8
          WHERE (
            SELECT count(*) FROM agents
            WHERE enrollment IN ('invite', 'mint')
@@ -810,7 +804,7 @@ export async function mintAgent(
            )
          )
          ON CONFLICT DO NOTHING
-         RETURNING id, name, description, scope, target_agent_id, trust_mode, ceiling_rung, allow_local_ingress, enrollment, state, expires_at, created_at`
+         RETURNING id, name, description, scope, target_agent_id, trust_level, trust_window_seconds, trust_revision, enrollment, state, expires_at, created_at`
       )
       .bind(
         agentId,
@@ -822,9 +816,8 @@ export async function mintAgent(
         expiresAt,
         now,
         LIMITS.MAX_EXTERNAL_AGENTS,
-        trustMode,
-        ceilingRung,
-        allowLocalIngress
+        trustLevel,
+        trustWindowSeconds
       ),
     db
       .prepare(
@@ -833,9 +826,8 @@ export async function mintAgent(
            json_object(
              'scope', scope,
              'target_id', target_agent_id,
-             'trust_mode', trust_mode,
-             'ceiling_rung', ceiling_rung,
-             'allow_local_ingress', allow_local_ingress,
+             'trust_level', trust_level,
+             'trust_window_seconds', trust_window_seconds,
              'expires_at', expires_at
            )
          FROM agents
@@ -849,9 +841,8 @@ export async function mintAgent(
   logAuditMirror("agent.minted", a, { type: "agent", id: inserted.id, label: inserted.name }, {
     scope,
     target_id: targetAgentId,
-    trust_mode: trustMode,
-    ceiling_rung: ceilingRung,
-    allow_local_ingress: allowLocalIngress,
+    trust_level: trustLevel,
+    trust_window_seconds: trustWindowSeconds,
     expires_at: expiresAt,
   });
   return { ...inserted, token };
@@ -904,7 +895,7 @@ export async function listAdminState(db) {
     db
       .prepare(
         `SELECT a.id, a.name, a.description, a.scope, a.target_agent_id,
-                a.trust_mode, a.ceiling_rung, a.allow_local_ingress,
+                a.trust_level, a.trust_window_seconds, a.trust_revision,
                 t.name AS target_name,
                 CASE WHEN a.scope = 'send' AND (
                        t.id IS NULL OR t.state != 'active' OR t.scope = 'send'
@@ -931,7 +922,7 @@ export async function listAdminState(db) {
     db
       .prepare(
         `SELECT i.id, i.scope, i.target_agent_id, t.name AS target_name,
-                i.trust_mode, i.ceiling_rung, i.allow_local_ingress,
+                i.trust_level, i.trust_window_seconds,
                 i.expires_at, i.created_at
          FROM invites i
          LEFT JOIN agents t ON t.id = i.target_agent_id
@@ -962,8 +953,9 @@ export async function listAdminMessages(db, { limit = 80 } = {}) {
   const n = Math.max(1, Math.min(Number.isInteger(limit) ? limit : 80, 100));
   const rows = await db
     .prepare(
-      `SELECT id, key, thread_id, sender_name, recipient_name, kind, status, attempts, max_attempts,
+      `SELECT id, key, thread_id, sender_id, sender_name, recipient_name, kind, status, attempts, max_attempts,
               lease_until, not_before, created_at, updated_at,
+              trust_action_id, trust_approved_by,
               length(payload) AS payload_bytes,
               length(result) AS result_bytes,
               substr(payload, 1, ?1) AS payload_preview,
@@ -994,6 +986,7 @@ export async function listAdminMessages(db, { limit = 80 } = {}) {
       id: r.id,
       key: r.key,
       thread_id: r.thread_id,
+      sender_id: r.sender_id,
       sender: r.sender_name,
       recipient: r.recipient_name,
       kind: r.kind,
@@ -1004,6 +997,8 @@ export async function listAdminMessages(db, { limit = 80 } = {}) {
       not_before: iso(r.not_before),
       created_at: iso(r.created_at),
       updated_at: iso(r.updated_at),
+      trust_action_id: r.trust_action_id ?? null,
+      trust_approved_by: r.trust_approved_by ?? null,
       payload_bytes: r.payload_bytes || 0,
       result_bytes: r.result_bytes || 0,
       payload_truncated: payloadTruncated,
@@ -1016,7 +1011,13 @@ export async function listAdminMessages(db, { limit = 80 } = {}) {
 
 export async function getAdminTask(db, taskId) {
   const row = await db.prepare("SELECT * FROM tasks WHERE id = ?1").bind(taskId).first();
-  return formatTask(row);
+  if (!row) return null;
+  return {
+    ...formatTask(row),
+    sender_id: row.sender_id,
+    trust_action_id: row.trust_action_id ?? null,
+    trust_approved_by: row.trust_approved_by ?? null,
+  };
 }
 
 export async function listAuditLog(db, { beforeId = null, limit = 100 } = {}) {
@@ -1073,7 +1074,7 @@ export async function adminCancelTask(db, taskId, actor) {
 export async function updateAgentScope(
   db,
   agentId,
-  { scope, targetAgentId = null, trustMode = null, ceilingRung = null, allowLocalIngress = null },
+  { scope, targetAgentId = null, trustLevel = null, trustWindowSeconds = null },
   actor
 ) {
   const a = requireActor(actor);
@@ -1110,9 +1111,8 @@ export async function updateAgentScope(
              'to_scope', ?1,
              'from_target', target_agent_id,
              'to_target', ?2,
-             'to_trust_mode', COALESCE(?9, trust_mode),
-             'to_ceiling_rung', COALESCE(?10, ceiling_rung),
-             'to_allow_local', COALESCE(?11, allow_local_ingress),
+             'to_trust_level', COALESCE(?9, trust_level),
+             'to_trust_window_seconds', COALESCE(?10, trust_window_seconds),
              'tasks_failed', CASE WHEN ?1 = 'send' THEN (SELECT count(*) FROM tasks WHERE recipient_id = agents.id AND status IN ('pending', 'claimed')) ELSE 0 END,
              'tasks_cancelled', CASE WHEN ?1 = 'receive' THEN (SELECT count(*) FROM tasks WHERE sender_id = agents.id AND (status = 'pending' OR (status = 'claimed' AND lease_until <= ?8)))
                                      WHEN ?1 = 'send' THEN (SELECT count(*) FROM tasks WHERE sender_id = agents.id AND recipient_id != ?2 AND (status = 'pending' OR (status = 'claimed' AND lease_until <= ?8)))
@@ -1121,19 +1121,18 @@ export async function updateAgentScope(
          FROM agents
          WHERE ${guard}`
       )
-      .bind(scope, targetAgentId, agentId, now, a.type, a.id, a.label, nowF, trustMode, ceilingRung, allowLocalIngress),
+      .bind(scope, targetAgentId, agentId, now, a.type, a.id, a.label, nowF, trustLevel, trustWindowSeconds),
     db
       .prepare(
         `UPDATE agents
          SET scope = ?1,
              target_agent_id = ?2,
-             trust_mode = COALESCE(?5, trust_mode),
-             ceiling_rung = COALESCE(?6, ceiling_rung),
-             allow_local_ingress = COALESCE(?7, allow_local_ingress)
+             trust_level = COALESCE(?5, trust_level),
+             trust_window_seconds = COALESCE(?6, trust_window_seconds)
          WHERE ${guard}
-         RETURNING id, name, description, scope, target_agent_id, trust_mode, ceiling_rung, allow_local_ingress, enrollment, state, expires_at`
+         RETURNING id, name, description, scope, target_agent_id, trust_level, trust_window_seconds, trust_revision, enrollment, state, expires_at`
       )
-      .bind(scope, targetAgentId, agentId, now, trustMode, ceilingRung, allowLocalIngress),
+      .bind(scope, targetAgentId, agentId, now, trustLevel, trustWindowSeconds),
     db
       .prepare(
         `UPDATE tasks
@@ -1176,6 +1175,19 @@ export async function updateAgentScope(
   return updated;
 }
 
+export async function syncAgentTrustInDb(db, agentId, { trustLevel, trustWindowSeconds = null, trustRevision = null }) {
+  await db
+    .prepare(
+      `UPDATE agents
+       SET trust_level = ?1,
+           trust_window_seconds = COALESCE(?2, trust_window_seconds),
+           trust_revision = COALESCE(?3, trust_revision)
+       WHERE id = ?4`
+    )
+    .bind(trustLevel, trustWindowSeconds, trustRevision, agentId)
+    .run();
+}
+
 export async function findReachableAgents(db, caller, queryTerm = "") {
   const now = nowSec();
   const rows = await db
@@ -1183,19 +1195,11 @@ export async function findReachableAgents(db, caller, queryTerm = "") {
       `SELECT r.name, r.description, r.last_seen_at
        FROM agents r
        WHERE ${REACHABLE_PREDICATE}
-         AND (?7 = '' OR instr(lower(r.name), lower(?7)) > 0 OR instr(lower(r.description), lower(?7)) > 0)
-       ORDER BY (lower(r.name) = lower(?7)) DESC, r.name ASC
+         AND (?5 = '' OR instr(lower(r.name), lower(?5)) > 0 OR instr(lower(r.description), lower(?5)) > 0)
+       ORDER BY (lower(r.name) = lower(?5)) DESC, r.name ASC
        LIMIT 20`
     )
-    .bind(
-      now,
-      caller.id,
-      caller.scope,
-      caller.target_agent_id,
-      caller.enrollment,
-      caller.allow_local_ingress ? 1 : 0,
-      queryTerm
-    )
+    .bind(now, caller.id, caller.scope, caller.target_agent_id, queryTerm)
     .all();
 
   return (rows.results || []).map((r) => ({
@@ -1208,7 +1212,18 @@ export async function findReachableAgents(db, caller, queryTerm = "") {
 export async function postTaskAtomic(
   db,
   caller,
-  { to, kind, payload, key, threadId, notBefore, maxAttempts, trustActionId = null, includeBodies = false }
+  {
+    to,
+    kind,
+    payload,
+    key,
+    threadId,
+    notBefore,
+    maxAttempts,
+    trustActionId = null,
+    trustApprovedBy = null,
+    includeBodies = false,
+  }
 ) {
   const now = nowSec();
   const nowF = nowFloat();
@@ -1219,22 +1234,23 @@ export async function postTaskAtomic(
     .prepare(
       `INSERT INTO tasks (
          id, key, thread_id, sender_id, sender_name, recipient_id, recipient_name,
-         kind, payload, status, attempts, max_attempts, not_before, created_at, updated_at, trust_action_id
+         kind, payload, status, attempts, max_attempts, not_before, created_at, updated_at,
+         trust_action_id, trust_approved_by
        )
        SELECT
-         ?8, ?9, ?10, s.id, s.name, r.id, r.name,
-         ?11, ?12, 'pending', 0, ?13, ?14, ?15, ?15, ?20
+         ?6, ?7, ?8, s.id, s.name, r.id, r.name,
+         ?9, ?10, 'pending', 0, ?11, ?12, ?13, ?13, ?18, ?19
        FROM agents s
-       JOIN agents r ON lower(r.name) = lower(?7)
+       JOIN agents r ON lower(r.name) = lower(?5)
        WHERE s.id = ?2
          AND s.state = 'active'
          AND (s.expires_at IS NULL OR s.expires_at > ?1)
          AND s.scope != 'receive'
          AND ${REACHABLE_PREDICATE}
-         AND (SELECT count(*) FROM tasks WHERE recipient_id = r.id AND (status = 'pending' OR (status = 'claimed' AND (lease_until > ?15 OR attempts < max_attempts)))) < ?16
-         AND (SELECT count(*) FROM tasks WHERE sender_id = s.id AND (status = 'pending' OR (status = 'claimed' AND (lease_until > ?15 OR attempts < max_attempts)))) < ?17
-         AND (SELECT count(*) FROM tasks WHERE sender_id = s.id AND created_at > ?15 - 60) < ?18
-         AND (SELECT count(*) FROM tasks WHERE sender_id = s.id AND created_at > ?15 - 86400) < ?19
+         AND (SELECT count(*) FROM tasks WHERE recipient_id = r.id AND (status = 'pending' OR (status = 'claimed' AND (lease_until > ?13 OR attempts < max_attempts)))) < ?14
+         AND (SELECT count(*) FROM tasks WHERE sender_id = s.id AND (status = 'pending' OR (status = 'claimed' AND (lease_until > ?13 OR attempts < max_attempts)))) < ?15
+         AND (SELECT count(*) FROM tasks WHERE sender_id = s.id AND created_at > ?13 - 60) < ?16
+         AND (SELECT count(*) FROM tasks WHERE sender_id = s.id AND created_at > ?13 - 86400) < ?17
        ON CONFLICT DO NOTHING
        RETURNING *`
     )
@@ -1243,8 +1259,6 @@ export async function postTaskAtomic(
       caller.id,
       caller.scope,
       caller.target_agent_id,
-      caller.enrollment,
-      caller.allow_local_ingress ? 1 : 0,
       to,
       taskId,
       key,
@@ -1258,7 +1272,8 @@ export async function postTaskAtomic(
       LIMITS.MAX_OPEN_SENDER,
       LIMITS.MAX_SENDER_PER_MIN,
       LIMITS.MAX_SENDER_PER_DAY,
-      trustActionId
+      trustActionId,
+      trustApprovedBy
     )
     .first();
 
@@ -1307,16 +1322,8 @@ export async function postTaskAtomic(
   }
 
   const reachable = await db
-    .prepare(`SELECT 1 FROM agents r WHERE lower(r.name) = lower(?7) AND ${REACHABLE_PREDICATE}`)
-    .bind(
-      now,
-      caller.id,
-      caller.scope,
-      caller.target_agent_id,
-      caller.enrollment,
-      caller.allow_local_ingress ? 1 : 0,
-      to
-    )
+    .prepare(`SELECT 1 FROM agents r WHERE lower(r.name) = lower(?5) AND ${REACHABLE_PREDICATE}`)
+    .bind(now, caller.id, caller.scope, caller.target_agent_id, to)
     .first();
 
   return { ok: false, code: reachable ? "queue_or_sender_limit" : "recipient_unavailable" };

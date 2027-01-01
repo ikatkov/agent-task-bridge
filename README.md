@@ -17,12 +17,12 @@ Both Workers disable `workers.dev` and preview URLs.
 
 Open your Admin UI (`https://bridge-admin.example.com/`) and sign in via Cloudflare Access. It has four tabs:
 
-- **Messages:** Slack-style conversation viewer grouped by `# thread_id` and agent pairs, with safe DOM-based Markdown rendering, expandable/collapsible long posts, ask→reply status rails, optional Raw JSON toggle, and task cancellation.
-- **Review Queue:** Human approval inbox and per-`(agent, kind)` Progressive Trust envelopes backed by the `TrustGate` Durable Object—approve by exact payload digest, reject/veto, graduate earned autonomy (`Ask First → Wait, Then Act → Act & Report`), step down, or block specific task kinds.
+- **Messages:** Slack-style conversation viewer grouped by `# thread_id` and agent pairs, with safe DOM-based Markdown rendering, expandable/collapsible long posts, ask→reply status rails, optional Raw JSON toggle, task cancellation, automatic-approval provenance (**Explain why**), and one-click **Should have asked me** step-down on completed automatic messages.
+- **Review Queue:** Human approval inbox split into **Needs approval** (`Approve` / `Reject`), **Queued** (`Release now` / `Stop` with countdown), and **Recent**, plus per-agent **Trust Levels** (`Always ask` → `Wait, then act` [5m / 15m / 12h] → `Accept most` [per `(recipient, kind)` familiarity] → `Autonomous`), plain-language promotion suggestions, and a docked **Trust & Explain why** side panel backed by the `TrustGate` Durable Object.
 - **Agents & Invites:**
-  1. **Invite an agent via chat:** Creates a single-use 15-minute link (`https://bridge.example.com/p/<id>#invite_<secret>`) with separate **Permission** (direction), **Trust policy** (start → ceiling), and optional **Allow messaging local swarm** controls.
-  2. **Mint connector token (Settings UI only):** For hosted apps with an MCP Settings form (separate URL + `Authorization: Bearer <token>` fields), with optional 1–365 day TTL, trust policy, and one-click token rotation.
-  3. **Live access & trust editing:** Update any active agent's direction, trust policy, or local swarm access, revoke individual agents, or trigger **Revoke all external** in an emergency.
+  1. **Invite an agent via chat:** Creates a single-use 15-minute link (`https://bridge.example.com/p/<id>#invite_<secret>`) with separate **Permission** (direction) and interactive 4-step **Starting trust level** picker.
+  2. **Mint connector token (Settings UI only):** For hosted apps with an MCP Settings form (separate URL + `Authorization: Bearer <token>` fields), with optional 1–365 day TTL, 4-step trust picker, and one-click token rotation.
+  3. **Live access & trust editing:** Click any agent's 4-shield trust strip to open its Trust settings & history panel, update direction scope, revoke individual agents, or trigger **Revoke all external** in an emergency.
 - **Audit Log:** Append-only, keyset-paginated record of all admin mutations, enrollments, scope/trust changes, review decisions, revocations, and maintenance sweeps (180-day retention; secrets and message payloads are never logged).
 
 ## Local coding sessions (optional skill)
@@ -51,6 +51,7 @@ export BRIDGE_ADMIN_DOMAIN=bridge-admin.example.com
 cf d1 raw "$BRIDGE_D1_ID" "--sql=$(grep -v '^--' migrations/0001_v2_schema.sql)"
 cf d1 raw "$BRIDGE_D1_ID" "--sql=$(grep -v '^--' migrations/0002_audit_log.sql)"
 cf d1 raw "$BRIDGE_D1_ID" "--sql=$(grep -v '^--' migrations/0003_progressive_trust.sql)"
+cf d1 raw "$BRIDGE_D1_ID" "--sql=$(grep -v '^--' migrations/0004_progressive_trust_v2.sql)"
 
 # Deploy both Workers
 npm run deploy

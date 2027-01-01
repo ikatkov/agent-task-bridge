@@ -97,48 +97,30 @@ export function isValidScope(scope) {
   return scope === "send" || scope === "receive" || scope === "exchange";
 }
 
-const TRUST_RUNG_ORDER = ["ask_first", "wait_then_act", "act_and_report", "auto"];
+export const TRUST_LEVELS = ["always_ask", "wait_then_act", "accept_most", "autonomous"];
+export const TRUST_WINDOWS = [300, 900, 43200];
 
-export function isValidTrustMode(mode) {
-  return typeof mode === "string" && TRUST_RUNG_ORDER.includes(mode);
+export function isValidTrustLevel(level) {
+  return typeof level === "string" && TRUST_LEVELS.includes(level);
 }
 
-export function isValidCeilingRung(rung) {
-  return rung === "forbid" || isValidTrustMode(rung);
+export function isValidTrustWindow(seconds) {
+  return typeof seconds === "number" && Number.isInteger(seconds) && TRUST_WINDOWS.includes(seconds);
 }
 
-export function normalizeTrustPolicy(
-  { trust_mode, ceiling_rung, allow_local_ingress },
-  defaults = { trust_mode: "auto", ceiling_rung: "auto", allow_local_ingress: false }
+export function normalizeTrustSettings(
+  { trust_level, trust_window_seconds },
+  defaults = { trust_level: "autonomous", trust_window_seconds: 300 }
 ) {
-  const allowLocal =
-    allow_local_ingress === undefined ? Boolean(defaults.allow_local_ingress) : allow_local_ingress;
-  if (typeof allowLocal !== "boolean") return null;
-
-  // Guardrail: enabling local swarm ingress without an explicit trust policy defaults to ask_first -> wait_then_act.
-  const defaultMode =
-    allowLocal && trust_mode === undefined && ceiling_rung === undefined && defaults.trust_mode === "auto"
-      ? "ask_first"
-      : defaults.trust_mode;
-  const defaultCeiling =
-    allowLocal && trust_mode === undefined && ceiling_rung === undefined && defaults.ceiling_rung === "auto"
-      ? "wait_then_act"
-      : defaults.ceiling_rung;
-
-  let mode = trust_mode === undefined ? defaultMode : trust_mode;
-  let ceiling = ceiling_rung === undefined ? defaultCeiling : ceiling_rung;
-  if (!isValidTrustMode(mode) || !isValidCeilingRung(ceiling)) return null;
-
-  if (ceiling === "forbid") {
-    mode = "ask_first";
-  } else if (TRUST_RUNG_ORDER.indexOf(mode) > TRUST_RUNG_ORDER.indexOf(ceiling)) {
-    return null;
-  }
-
+  const level = trust_level === undefined ? defaults.trust_level : trust_level;
+  const windowSeconds =
+    trust_window_seconds === undefined || trust_window_seconds === null
+      ? defaults.trust_window_seconds
+      : trust_window_seconds;
+  if (!isValidTrustLevel(level) || !isValidTrustWindow(windowSeconds)) return null;
   return {
-    trustMode: mode,
-    ceilingRung: ceiling,
-    allowLocalIngress: allowLocal ? 1 : 0,
+    trustLevel: level,
+    trustWindowSeconds: windowSeconds,
   };
 }
 

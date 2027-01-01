@@ -1,13 +1,17 @@
 // TrustGate Durable Object — hosts the generic Progressive Trust Engine (src/trust/core/)
 // for Agent Task Bridge with SQLite persistence, exact alarm()-driven wait_then_act timers,
-// and live D1 agent/grant projection.
+// per-agent 4-step trust levels (always_ask, wait_then_act, accept_most, autonomous),
+// Release now / Stop / Should have asked me, and live D1 agent projection.
 
 import { DurableObject } from "cloudflare:workers";
 import {
+  AUTOMATIC_APPROVAL_SOURCES,
+  PreconditionRefusedError,
   SqlTrustStore,
   TrustEngine,
   type Action,
   type Grant,
+  type LearnedPatternSummary,
   type Rung,
   type TrustEnvelope,
 } from "./trust/core/index.ts";
@@ -19,13 +23,16 @@ import {
   type BridgeBackend,
   type BridgeTaskRecord,
 } from "./trust/bridge-adapter.ts";
-import { postTaskAtomic, recordAuditEvent } from "./db.js";
-import { LIMITS } from "./validation.js";
+import { postTaskAtomic, recordAuditEvent, syncAgentTrustInDb } from "./db.js";
+import { LIMITS, TRUST_WINDOWS } from "./validation.js";
 
 interface TrustGateEnv {
   DB: D1Database;
-  TRUST_WAIT_SECONDS?: string;
+  TRUST_TEST_WAIT_SECONDS?: string;
   TRUST_PROMOTE_AFTER?: string;
+  TRUST_ACCEPT_MOST_PROMOTE_AFTER?: string;
+  TRUST_ACCEPT_MOST_MIN_SPAN_SECONDS?: string;
+  TRUST_FAMILIARITY_EXAMPLES?: string;
 }
 
 interface RawAgentRow {
@@ -38,9 +45,9 @@ interface RawAgentRow {
   expires_at: number | null;
   created_at: number;
   revoked_at: number | null;
-  trust_mode: Rung;
-  ceiling_rung: Rung | "forbid";
-  allow_local_ingress: number;
+  trust_level: Rung;
+  trust_window_seconds: number;
+  trust_revision: number;
 }
 
 function toBridgeAgent(row: RawAgentRow | null): BridgeAgentRecord | undefined {
@@ -53,37 +60,37 @@ function toBridgeAgent(row: RawAgentRow | null): BridgeAgentRecord | undefined {
     enrollment: row.enrollment,
     state: row.state,
     expiresAt: row.expires_at,
-    trustMode: row.trust_mode,
-    ceilingRung: row.ceiling_rung,
-    allowLocalIngress: Boolean(row.allow_local_ingress),
+    trustLevel: row.trust_level,
+    trustWindowSeconds: row.trust_window_seconds,
   };
 }
 
-function toLiveGrant(row: RawAgentRow | null): Grant | undefined {
-  if (!row) return undefined;
-  return {
-    grantId: row.id,
-    token: "",
-    tenant: "bridge",
-    actor: row.id,
-    ceilingRung: row.ceiling_rung,
-    createdAt: row.created_at * 1000,
-    expiresAt: row.expires_at != null ? row.expires_at * 1000 : undefined,
-    revokedAt: row.state === "revoked" ? (row.revoked_at ?? 1) * 1000 : undefined,
-  };
+function normalizeWindowSeconds(raw: number | undefined | null): number {
+  if (typeof raw === "number" && TRUST_WINDOWS.includes(raw)) return raw;
+  return 300;
 }
 
 export class TrustGate extends DurableObject<TrustGateEnv> {
   private readonly store: SqlTrustStore;
   private readonly engine: TrustEngine;
+  private readonly testWaitSeconds: number | null;
 
   constructor(ctx: DurableObjectState, env: TrustGateEnv) {
     super(ctx, env);
 
+    const parsedTestWait = this.env.TRUST_TEST_WAIT_SECONDS
+      ? parseInt(this.env.TRUST_TEST_WAIT_SECONDS, 10)
+      : NaN;
+    this.testWaitSeconds =
+      Number.isFinite(parsedTestWait) && parsedTestWait > 0 ? parsedTestWait : null;
+
+    const effectiveWaitMs = (windowSeconds: number) =>
+      (this.testWaitSeconds ?? normalizeWindowSeconds(windowSeconds)) * 1000;
+
     const readAgentById = async (id: string): Promise<RawAgentRow | null> =>
       (await this.env.DB.prepare(
         `SELECT id, name, scope, target_agent_id, enrollment, state, expires_at,
-                created_at, revoked_at, trust_mode, ceiling_rung, allow_local_ingress
+                created_at, revoked_at, trust_level, trust_window_seconds, trust_revision
          FROM agents WHERE id = ?1`
       )
         .bind(id)
@@ -92,11 +99,27 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
     const readAgentByName = async (name: string): Promise<RawAgentRow | null> =>
       (await this.env.DB.prepare(
         `SELECT id, name, scope, target_agent_id, enrollment, state, expires_at,
-                created_at, revoked_at, trust_mode, ceiling_rung, allow_local_ingress
+                created_at, revoked_at, trust_level, trust_window_seconds, trust_revision
          FROM agents WHERE lower(name) = lower(?1)`
       )
         .bind(name)
         .first<RawAgentRow>()) ?? null;
+
+    const toLiveGrant = (row: RawAgentRow | null): Grant | undefined => {
+      if (!row) return undefined;
+      return {
+        grantId: row.id,
+        token: "",
+        tenant: "bridge",
+        actor: row.id,
+        defaultRung: row.trust_level,
+        waitWindowMs: effectiveWaitMs(row.trust_window_seconds),
+        ceilingRung: "autonomous",
+        createdAt: row.created_at * 1000,
+        expiresAt: row.expires_at != null ? row.expires_at * 1000 : undefined,
+        revokedAt: row.state === "revoked" ? (row.revoked_at ?? 1) * 1000 : undefined,
+      };
+    };
 
     const backend: BridgeBackend = {
       async getAgentById(id) {
@@ -115,6 +138,7 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
         notBefore,
         maxAttempts,
         trustActionId,
+        trustApprovedBy,
       }) => {
         const res = await postTaskAtomic(
           this.env.DB,
@@ -123,7 +147,6 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
             scope: sender.scope,
             target_agent_id: sender.targetAgentId ?? null,
             enrollment: sender.enrollment,
-            allow_local_ingress: sender.allowLocalIngress ? 1 : 0,
           },
           {
             to: recipient.name,
@@ -134,11 +157,20 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
             notBefore: notBefore ?? null,
             maxAttempts: maxAttempts ?? 3,
             trustActionId,
+            trustApprovedBy: trustApprovedBy ?? null,
             includeBodies: true,
           }
         );
         if (!res.ok) {
-          throw new Error(res.code || "enqueue_failed");
+          const code = res.code || "enqueue_failed";
+          if (
+            code === "queue_or_sender_limit" ||
+            code === "recipient_unavailable" ||
+            code === "unauthorized"
+          ) {
+            throw new PreconditionRefusedError(code);
+          }
+          throw new Error(code);
         }
         const t = res.task;
         return {
@@ -155,12 +187,14 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
           maxAttempts: t.max_attempts,
           status: t.status,
           trustActionId,
+          trustApprovedBy: trustApprovedBy ?? null,
         } satisfies BridgeTaskRecord;
       },
       getTaskById: async (id) => {
         const row = await this.env.DB.prepare(
           `SELECT id, sender_id, sender_name, recipient_id, recipient_name,
-                  kind, payload, key, thread_id, not_before, max_attempts, status, trust_action_id
+                  kind, payload, key, thread_id, not_before, max_attempts, status,
+                  trust_action_id, trust_approved_by
            FROM tasks WHERE id = ?1`
         )
           .bind(id)
@@ -178,6 +212,7 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
             max_attempts: number;
             status: BridgeTaskRecord["status"];
             trust_action_id: string | null;
+            trust_approved_by: BridgeTaskRecord["trustApprovedBy"];
           }>();
         if (!row) return undefined;
         return {
@@ -194,12 +229,25 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
           maxAttempts: row.max_attempts,
           status: row.status,
           trustActionId: row.trust_action_id,
+          trustApprovedBy: row.trust_approved_by ?? null,
         };
       },
     };
 
-    const waitSec = Math.max(1, parseInt(this.env.TRUST_WAIT_SECONDS || "900", 10) || 900);
     const promoteAfter = Math.max(1, parseInt(this.env.TRUST_PROMOTE_AFTER || "3", 10) || 3);
+    const acceptMostPromoteAfter = Math.max(
+      1,
+      parseInt(this.env.TRUST_ACCEPT_MOST_PROMOTE_AFTER || "10", 10) || 10
+    );
+    const rawSpan = this.env.TRUST_ACCEPT_MOST_MIN_SPAN_SECONDS;
+    const acceptMostMinSpanSec =
+      rawSpan !== undefined && rawSpan !== "" && !Number.isNaN(parseInt(rawSpan, 10))
+        ? Math.max(0, parseInt(rawSpan, 10))
+        : 24 * 3600;
+    const familiarityThreshold = Math.max(
+      1,
+      parseInt(this.env.TRUST_FAMILIARITY_EXAMPLES || "3", 10) || 3
+    );
 
     this.store = new SqlTrustStore(this.ctx.storage.sql, {
       grantResolver: {
@@ -213,12 +261,31 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
       store: this.store,
       rules: bridgeRules({
         promoteAfter,
-        waitWindowMs: waitSec * 1000,
+        acceptMostPromoteAfter,
+        acceptMostMinSpanMs: acceptMostMinSpanSec * 1000,
+        familiarityThreshold,
+        waitWindowMs: effectiveWaitMs(300),
         expiresAfterMs: 72 * 60 * 60 * 1000,
         verifyRequired: true,
       }),
       adapters: [createBridgeAdapter(backend, { deferredVerification: true })],
     });
+  }
+
+  private async readAgent(agentId: string): Promise<RawAgentRow | null> {
+    return (
+      (await this.env.DB.prepare(
+        `SELECT id, name, scope, target_agent_id, enrollment, state, expires_at,
+                created_at, revoked_at, trust_level, trust_window_seconds, trust_revision
+         FROM agents WHERE id = ?1`
+      )
+        .bind(agentId)
+        .first<RawAgentRow>()) ?? null
+    );
+  }
+
+  private effectiveWaitMs(windowSeconds: number): number {
+    return (this.testWaitSeconds ?? normalizeWindowSeconds(windowSeconds)) * 1000;
   }
 
   private async syncAlarm(): Promise<void> {
@@ -285,7 +352,6 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
       max_attempts: number;
     }
   ) {
-    // Enforce per-sender review queue cap before creating a new held action (idempotent retries bypass cap).
     const existingByKey = args.key
       ? await this.store.findActionByProposalKey("bridge", senderId, `${senderId}:${args.key}`)
       : undefined;
@@ -309,12 +375,19 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
       const code =
         reason === "unauthorized" || reason === "grant_revoked" || reason === "grant_expired"
           ? "unauthorized"
+          : reason === "queue_or_sender_limit"
+          ? "queue_or_sender_limit"
           : reason === "recipient_unavailable" || reason.includes("bridge.forbid-unreachable")
           ? "recipient_unavailable"
-          : reason.includes("Blocked envelope") || reason.includes("grant ceiling")
-          ? "operation_not_permitted"
           : "operation_not_permitted";
-      const status = code === "unauthorized" ? 401 : code === "recipient_unavailable" ? 400 : 403;
+      const status =
+        code === "unauthorized"
+          ? 401
+          : code === "queue_or_sender_limit"
+          ? 429
+          : code === "recipient_unavailable"
+          ? 400
+          : 403;
       return { ok: false, code, status, action: res.action };
     }
 
@@ -382,6 +455,10 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
     });
     const afterEnv = await this.engine.getEnvelope(existing.envelopeId);
     if (afterEnv && beforeEnv && beforeEnv.currentRung !== afterEnv.currentRung) {
+      await syncAgentTrustInDb(this.env.DB, afterEnv.actor, {
+        trustLevel: afterEnv.currentRung,
+        trustRevision: afterEnv.revision,
+      });
       await recordAuditEvent(
         this.env.DB,
         { type: "system", label: "trust_gate" },
@@ -389,9 +466,8 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
         { type: "agent", id: afterEnv.actor },
         {
           envelope_id: afterEnv.id,
-          scope_key: afterEnv.scopeKey ?? null,
-          from_rung: beforeEnv.currentRung,
-          to_rung: afterEnv.currentRung,
+          from_level: beforeEnv.currentRung,
+          to_level: afterEnv.currentRung,
           reason: detail ?? `recipient_${status}`,
         }
       );
@@ -402,25 +478,224 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
 
   // --- Admin-facing RPCs (invoked ONLY by Access-protected Admin Worker) ---
 
-  async getReviewSummary(): Promise<{ held: number; promotions_ready: number }> {
+  async getReviewSummary(): Promise<{
+    held: number;
+    needs_approval: number;
+    queued: number;
+    promotions_ready: number;
+    suggestions_by_agent: Record<string, { nextRung: Rung; reasons: string[] }>;
+  }> {
     const held = await this.engine.listActions({ tenant: "bridge", status: "held" });
+    const queued = held.filter((a) => a.supervisionRung === "wait_then_act").length;
+    const needsApproval = held.length - queued;
     const envelopes = await this.engine.listEnvelopes("bridge");
-    const promotionsReady = envelopes.filter((e) => e.state === "active" && Boolean(e.promotionCandidate)).length;
-    return { held: held.length, promotions_ready: promotionsReady };
+    const suggestionsByAgent: Record<string, { nextRung: Rung; reasons: string[] }> = {};
+    for (const e of envelopes) {
+      if (e.state === "active" && e.promotionCandidate) {
+        suggestionsByAgent[e.actor] = {
+          nextRung: e.promotionCandidate.nextRung,
+          reasons: e.promotionCandidate.reasons,
+        };
+      }
+    }
+    const promotionsReady = Object.keys(suggestionsByAgent).length;
+    return {
+      held: held.length,
+      needs_approval: needsApproval,
+      queued,
+      promotions_ready: promotionsReady,
+      suggestions_by_agent: suggestionsByAgent,
+    };
+  }
+
+  async getActionFlags(actionIds: string[]): Promise<
+    Record<
+      string,
+      {
+        approval_source: string | null;
+        released_by: string | null;
+        can_say_should_have_asked: boolean;
+        should_have_asked: Action["shouldHaveAsked"];
+        decision_basis: Action["decisionBasis"];
+      }
+    >
+  > {
+    const out: Record<
+      string,
+      {
+        approval_source: string | null;
+        released_by: string | null;
+        can_say_should_have_asked: boolean;
+        should_have_asked: Action["shouldHaveAsked"];
+        decision_basis: Action["decisionBasis"];
+      }
+    > = {};
+    for (const id of actionIds.slice(0, 100)) {
+      const a = await this.engine.getAction(id);
+      if (!a) continue;
+      const isAuto =
+        Boolean(a.approvalSource) &&
+        AUTOMATIC_APPROVAL_SOURCES.includes(a.approvalSource as Rung);
+      out[id] = {
+        approval_source: a.approvalSource ?? null,
+        released_by: a.releasedBy ?? null,
+        can_say_should_have_asked:
+          a.status === "completed" && isAuto && !a.shouldHaveAsked,
+        should_have_asked: a.shouldHaveAsked ?? null,
+        decision_basis: a.decisionBasis ?? null,
+      };
+    }
+    return out;
   }
 
   async listReviewState(): Promise<{
     held_actions: Action[];
     recent_actions: Action[];
-    envelopes: TrustEnvelope[];
+    envelopes: Array<TrustEnvelope & { learned_patterns: LearnedPatternSummary[] }>;
   }> {
-    // Run tick lazily on admin view load too, so any just-elapsed timers show accurate state immediately.
     await this.runTick();
     const allActions = await this.engine.listActions({ tenant: "bridge" });
     const held = allActions.filter((a) => a.status === "held");
     const recent = allActions.filter((a) => a.status !== "held").slice(0, 40);
     const envelopes = await this.engine.listEnvelopes("bridge");
-    return { held_actions: held, recent_actions: recent, envelopes };
+    const enrichedEnvelopes = await Promise.all(
+      envelopes.map(async (env) => ({
+        ...env,
+        learned_patterns: await this.engine.getLearnedPatterns(env.id),
+      }))
+    );
+    return { held_actions: held, recent_actions: recent, envelopes: enrichedEnvelopes };
+  }
+
+  async getAgentTrustView(agentId: string) {
+    const agent = await this.readAgent(agentId);
+    if (!agent) return null;
+    const windowSec = normalizeWindowSeconds(agent.trust_window_seconds);
+    const envelope = await this.engine.ensureEnvelope(
+      { tenant: "bridge", actor: agent.id, grantId: agent.id },
+      "bridge.send",
+      null,
+      { rung: agent.trust_level, waitWindowMs: this.effectiveWaitMs(windowSec) }
+    );
+    const patterns = await this.engine.getLearnedPatterns(envelope.id);
+    return {
+      agent_id: agent.id,
+      agent_name: agent.name,
+      mode: envelope.currentRung,
+      window_seconds: windowSec,
+      revision: envelope.revision,
+      state: envelope.state,
+      suggestion: envelope.promotionCandidate
+        ? {
+            mode: envelope.promotionCandidate.nextRung,
+            reasons: envelope.promotionCandidate.reasons,
+            qualifying_count: envelope.promotionCandidate.qualifyingCount,
+          }
+        : null,
+      learned_patterns: patterns,
+      history: [...envelope.events].reverse(),
+      envelope_id: envelope.id,
+    };
+  }
+
+  async getActionExplanation(actionId: string) {
+    const action = await this.engine.getAction(actionId);
+    if (!action) return null;
+    const envelope = await this.engine.getEnvelope(action.envelopeId);
+    const agent = await this.readAgent(action.spec.caller.actor);
+    const isAuto =
+      Boolean(action.approvalSource) &&
+      AUTOMATIC_APPROVAL_SOURCES.includes(action.approvalSource as Rung);
+    return {
+      action,
+      agent_id: action.spec.caller.actor,
+      agent_name: agent?.name ?? String(action.spec.facts?.senderName ?? action.spec.caller.actor),
+      approved_by_level: isAuto ? action.approvalSource : null,
+      can_say_should_have_asked:
+        action.status === "completed" && isAuto && !action.shouldHaveAsked,
+      should_have_asked: action.shouldHaveAsked ?? null,
+      trust: envelope
+        ? {
+            mode: envelope.currentRung,
+            window_seconds: normalizeWindowSeconds(agent?.trust_window_seconds),
+            revision: envelope.revision,
+          }
+        : null,
+    };
+  }
+
+  async setAgentTrustLevel(
+    agentId: string,
+    input: {
+      trustLevel: Rung;
+      trustWindowSeconds?: number;
+      expectedRevision?: number;
+      source?: string;
+      reason?: string;
+      relatedActionId?: string;
+    },
+    adminEmail: string
+  ) {
+    const agent = await this.readAgent(agentId);
+    if (!agent || agent.state !== "active") {
+      throw new Error("agent_not_found");
+    }
+    const prevWindowSec = normalizeWindowSeconds(agent.trust_window_seconds);
+    const nextWindowSec =
+      input.trustWindowSeconds !== undefined
+        ? normalizeWindowSeconds(input.trustWindowSeconds)
+        : prevWindowSec;
+
+    const existing = await this.engine.ensureEnvelope(
+      { tenant: "bridge", actor: agent.id, grantId: agent.id },
+      "bridge.send",
+      null,
+      { rung: agent.trust_level, waitWindowMs: this.effectiveWaitMs(prevWindowSec) }
+    );
+
+    const prevMode = existing.currentRung;
+    const updated = await this.engine.setTrustLevel(existing.id, {
+      rung: input.trustLevel,
+      waitWindowMs: this.effectiveWaitMs(nextWindowSec),
+      expectedRevision: input.expectedRevision,
+      actor: adminEmail,
+      source: input.source ?? "settings_review",
+      reason: input.reason,
+      relatedActionId: input.relatedActionId,
+    });
+
+    // If only window_seconds changed in test override mode, engine.waitWindowMs might be unchanged;
+    // always persist D1 trust_window_seconds and keep revision monotonic.
+    const nextRevision =
+      nextWindowSec !== prevWindowSec && updated.revision === existing.revision
+        ? updated.revision + 1
+        : updated.revision;
+
+    await syncAgentTrustInDb(this.env.DB, agent.id, {
+      trustLevel: updated.currentRung,
+      trustWindowSeconds: nextWindowSec,
+      trustRevision: nextRevision,
+    });
+
+    if (prevMode !== updated.currentRung || prevWindowSec !== nextWindowSec) {
+      await recordAuditEvent(
+        this.env.DB,
+        { type: "admin", label: adminEmail },
+        "trust.level_changed",
+        { type: "agent", id: agent.id, label: agent.name },
+        {
+          from_level: prevMode,
+          to_level: updated.currentRung,
+          from_window_seconds: prevWindowSec,
+          to_window_seconds: nextWindowSec,
+          source: input.source ?? "settings_review",
+          reason: input.reason ? input.reason.slice(0, 200) : null,
+        }
+      );
+    }
+
+    await this.syncAlarm();
+    return this.getAgentTrustView(agent.id);
   }
 
   async approveAction(actionId: string, adminEmail: string, expectedDigest?: string) {
@@ -432,6 +707,28 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
         this.env.DB,
         { type: "admin", label: adminEmail },
         "task.approved",
+        { type: "task", id: taskId || res.action.id },
+        {
+          action_id: res.action.id,
+          sender: res.action.spec.facts?.senderName ?? null,
+          recipient: res.action.spec.facts?.recipientName ?? null,
+          kind: res.action.spec.facts?.kind ?? null,
+          status: res.action.status,
+        }
+      );
+    }
+    return res;
+  }
+
+  async releaseAction(actionId: string, adminEmail: string, expectedDigest?: string) {
+    const res = await this.engine.releaseNow(actionId, adminEmail, { expectedDigest });
+    await this.syncAlarm();
+    const taskId = (res.action.result as { task?: { id?: string } } | undefined)?.task?.id ?? null;
+    if (!res.alreadyProcessed) {
+      await recordAuditEvent(
+        this.env.DB,
+        { type: "admin", label: adminEmail },
+        "task.released_now",
         { type: "task", id: taskId || res.action.id },
         {
           action_id: res.action.id,
@@ -463,13 +760,13 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
     return { action };
   }
 
-  async vetoAction(actionId: string, adminEmail: string, reason = "vetoed") {
-    const action = await this.engine.veto(actionId, adminEmail, reason);
+  async stopAction(actionId: string, adminEmail: string, reason = "stopped") {
+    const action = await this.engine.stop(actionId, adminEmail, reason);
     await this.syncAlarm();
     await recordAuditEvent(
       this.env.DB,
       { type: "admin", label: adminEmail },
-      "task.vetoed",
+      "task.stopped",
       { type: "task", id: action.id },
       {
         sender: action.spec.facts?.senderName ?? null,
@@ -481,9 +778,42 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
     return { action };
   }
 
+  async shouldHaveAsked(actionId: string, adminEmail: string, reason?: string) {
+    const res = await this.engine.shouldHaveAsked(actionId, adminEmail, reason);
+    if (!res.alreadyRecorded) {
+      await syncAgentTrustInDb(this.env.DB, res.envelope.actor, {
+        trustLevel: res.envelope.currentRung,
+        trustRevision: res.envelope.revision,
+      });
+      await recordAuditEvent(
+        this.env.DB,
+        { type: "admin", label: adminEmail },
+        "trust.should_have_asked",
+        { type: "task", id: res.action.id },
+        {
+          agent_id: res.envelope.actor,
+          approved_mode: res.action.shouldHaveAsked?.approvedMode ?? null,
+          from_level: res.action.shouldHaveAsked?.fromRung ?? null,
+          to_level: res.movedTo ?? res.envelope.currentRung,
+        }
+      );
+    }
+    await this.syncAlarm();
+    const explanation = await this.getActionExplanation(actionId);
+    return {
+      already_recorded: res.alreadyRecorded,
+      moved_to: res.movedTo,
+      explanation,
+    };
+  }
+
   async confirmStepUp(envelopeId: string, adminEmail: string) {
     const before = await this.engine.getEnvelope(envelopeId);
     const envelope = await this.engine.confirmStepUp(envelopeId, adminEmail);
+    await syncAgentTrustInDb(this.env.DB, envelope.actor, {
+      trustLevel: envelope.currentRung,
+      trustRevision: envelope.revision,
+    });
     await this.syncAlarm();
     await recordAuditEvent(
       this.env.DB,
@@ -492,9 +822,8 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
       { type: "agent", id: envelope.actor },
       {
         envelope_id: envelope.id,
-        scope_key: envelope.scopeKey ?? null,
-        from_rung: before?.currentRung ?? null,
-        to_rung: envelope.currentRung,
+        from_level: before?.currentRung ?? null,
+        to_level: envelope.currentRung,
       }
     );
     return { envelope };
@@ -503,6 +832,10 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
   async stepDown(envelopeId: string, adminEmail: string, reason = "manual_step_down") {
     const before = await this.engine.getEnvelope(envelopeId);
     const envelope = await this.engine.stepDown(envelopeId, adminEmail, reason);
+    await syncAgentTrustInDb(this.env.DB, envelope.actor, {
+      trustLevel: envelope.currentRung,
+      trustRevision: envelope.revision,
+    });
     await this.syncAlarm();
     await recordAuditEvent(
       this.env.DB,
@@ -511,9 +844,8 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
       { type: "agent", id: envelope.actor },
       {
         envelope_id: envelope.id,
-        scope_key: envelope.scopeKey ?? null,
-        from_rung: before?.currentRung ?? null,
-        to_rung: envelope.currentRung,
+        from_level: before?.currentRung ?? null,
+        to_level: envelope.currentRung,
         reason: reason.slice(0, 200),
       }
     );
@@ -524,6 +856,10 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
     const envelope = blocked
       ? await this.engine.blockEnvelope(envelopeId, adminEmail, reason || "blocked_by_operator")
       : await this.engine.unblockEnvelope(envelopeId, adminEmail, reason || "unblocked_by_operator");
+    await syncAgentTrustInDb(this.env.DB, envelope.actor, {
+      trustLevel: envelope.currentRung,
+      trustRevision: envelope.revision,
+    });
     await this.syncAlarm();
     await recordAuditEvent(
       this.env.DB,
@@ -532,7 +868,6 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
       { type: "agent", id: envelope.actor },
       {
         envelope_id: envelope.id,
-        scope_key: envelope.scopeKey ?? null,
         state: envelope.state,
       }
     );
@@ -559,8 +894,30 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
   }
 
   async onAgentPolicyChanged(agentId: string, actorLabel: string): Promise<void> {
-    await this.engine.syncGrantTightening(agentId, actorLabel, "agent_policy_changed");
-    // Also cancel any held actions whose sender/recipient pair is no longer reachable under updated scope.
+    const agent = await this.readAgent(agentId);
+    if (agent && agent.state === "active") {
+      const windowSec = normalizeWindowSeconds(agent.trust_window_seconds);
+      const env = await this.engine.ensureEnvelope(
+        { tenant: "bridge", actor: agent.id, grantId: agent.id },
+        "bridge.send",
+        null,
+        { rung: agent.trust_level, waitWindowMs: this.effectiveWaitMs(windowSec) }
+      );
+      if (env.currentRung !== agent.trust_level || env.waitWindowMs !== this.effectiveWaitMs(windowSec)) {
+        const updated = await this.engine.setTrustLevel(env.id, {
+          rung: agent.trust_level,
+          waitWindowMs: this.effectiveWaitMs(windowSec),
+          actor: actorLabel,
+          source: "scope_update",
+        });
+        await syncAgentTrustInDb(this.env.DB, agent.id, {
+          trustLevel: updated.currentRung,
+          trustWindowSeconds: windowSec,
+          trustRevision: updated.revision,
+        });
+      }
+    }
+
     const held = await this.engine.listActions({ tenant: "bridge", status: "held" });
     const now = Date.now();
     for (const a of held) {
@@ -568,23 +925,11 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
       if (!pre?.senderId || !pre?.recipientId) continue;
       if (pre.senderId !== agentId && pre.recipientId !== agentId) continue;
       const [sRow, rRow] = await Promise.all([
-        this.env.DB.prepare(
-          `SELECT id, name, scope, target_agent_id, enrollment, state, expires_at,
-                  created_at, revoked_at, trust_mode, ceiling_rung, allow_local_ingress
-           FROM agents WHERE id = ?1`
-        )
-          .bind(pre.senderId)
-          .first<RawAgentRow>(),
-        this.env.DB.prepare(
-          `SELECT id, name, scope, target_agent_id, enrollment, state, expires_at,
-                  created_at, revoked_at, trust_mode, ceiling_rung, allow_local_ingress
-           FROM agents WHERE id = ?1`
-        )
-          .bind(pre.recipientId)
-          .first<RawAgentRow>(),
+        this.readAgent(pre.senderId),
+        this.readAgent(pre.recipientId),
       ]);
-      const s = toBridgeAgent(sRow ?? null);
-      const r = toBridgeAgent(rRow ?? null);
+      const s = toBridgeAgent(sRow);
+      const r = toBridgeAgent(rRow);
       if (!s || !r || !isBridgeAgentReachable(s, r, now)) {
         try {
           await this.engine.cancel(a.id, actorLabel, "scope_changed_unreachable");

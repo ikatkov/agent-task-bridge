@@ -1,6 +1,27 @@
-export type Rung = 'ask_first' | 'wait_then_act' | 'act_and_report' | 'auto'
+export type Rung = 'always_ask' | 'wait_then_act' | 'accept_most' | 'autonomous'
 
-export const RUNG_ORDER: readonly Rung[] = ['ask_first', 'wait_then_act', 'act_and_report', 'auto']
+export const RUNG_ORDER: readonly Rung[] = [
+  'always_ask',
+  'wait_then_act',
+  'accept_most',
+  'autonomous',
+]
+
+export type TrustWindowSeconds = 300 | 900 | 43200
+
+export const TRUST_WINDOW_SECONDS: readonly TrustWindowSeconds[] = [300, 900, 43200]
+export const DEFAULT_WAIT_WINDOW_MS = 300_000
+export const DEFAULT_FAMILIARITY_EXAMPLES = 3
+export const DEFAULT_ACCEPT_MOST_PROMOTE_AFTER = 10
+export const DEFAULT_ACCEPT_MOST_MIN_SPAN_MS = 24 * 60 * 60 * 1000
+
+export type ApprovalSource = 'human' | 'wait_then_act' | 'accept_most' | 'autonomous'
+
+export const AUTOMATIC_APPROVAL_SOURCES: readonly Rung[] = [
+  'wait_then_act',
+  'accept_most',
+  'autonomous',
+]
 
 export type RuleEffect = 'permit' | 'forbid'
 
@@ -48,6 +69,8 @@ export interface Grant {
   allowedTools?: string[]
   allowedRules?: string[]
   ceilingRung?: Rung | 'forbid'
+  defaultRung?: Rung
+  waitWindowMs?: number
   createdAt: number
   expiresAt?: number
   revokedAt?: number
@@ -65,6 +88,9 @@ export interface CapabilityRule {
   ceilingRung?: Rung
   ladder?: Rung[]
   promoteAfter?: number
+  acceptMostPromoteAfter?: number
+  acceptMostMinSpanMs?: number
+  familiarityThreshold?: number
   waitWindowMs?: number
   expiresAfterMs?: number
   verifyRequired?: boolean
@@ -83,6 +109,8 @@ export interface PreparedAction {
   summary: string
   payload: unknown
   preconditions?: Record<string, unknown>
+  patternKey?: string
+  patternFields?: Record<string, unknown>
   proposalKey?: string
   idempotencyKey?: string
   dedupKey?: string
@@ -125,6 +153,8 @@ export interface ActionSpec {
   facts: Record<string, unknown>
   summary: string
   preconditions?: Record<string, unknown>
+  patternKey: string
+  patternFields?: Record<string, unknown>
   proposalKey?: string
   idempotencyKey: string
   dedupKey: string
@@ -132,6 +162,32 @@ export interface ActionSpec {
   scopeKey?: string | null
   caller: Caller
   digest: string
+}
+
+export interface DecisionBasis {
+  outcome: 'ask' | 'queue' | 'approve'
+  kind: 'mode' | 'learned' | 'ask'
+  reason?:
+    | 'always_ask'
+    | 'unfamiliar'
+    | 'corrected'
+    | 'review_expires'
+    | 'suspended'
+    | 'wait_then_act'
+  patternKey?: string
+  examples?: string[]
+  needed?: number
+  windowMs?: number
+  withdrawnReason?: string
+}
+
+export interface ShouldHaveAskedRecord {
+  at: number
+  actor: string
+  approvedMode: Rung
+  fromRung: Rung
+  toRung: Rung | null
+  reason?: string
 }
 
 export interface ActionEvent {
@@ -156,6 +212,12 @@ export interface Action {
   expiresAt?: number | null
   approvedBy?: string | null
   approvedAt?: number | null
+  approvalSource?: ApprovalSource | null
+  releasedBy?: string | null
+  releasedAt?: number | null
+  decisionBasis?: DecisionBasis | null
+  shouldHaveAsked?: ShouldHaveAskedRecord | null
+  objectedAt?: number | null
   result?: unknown
   error?: string | null
   verification?: VerifyResult | null
@@ -166,6 +228,7 @@ export interface PromotionCandidate {
   nextRung: Rung
   qualifyingCount: number
   actionIds: string[]
+  reasons: string[]
   createdAt: number
 }
 
@@ -180,9 +243,13 @@ export interface EnvelopeEvent {
   at: number
   type: string
   actor?: string
+  source?: string
   detail?: string
   fromRung?: Rung
   toRung?: Rung
+  fromWindowMs?: number
+  toWindowMs?: number
+  relatedActionId?: string
 }
 
 export interface TrustEnvelope {
@@ -195,6 +262,9 @@ export interface TrustEnvelope {
   tool: string
   state: EnvelopeState
   currentRung: Rung
+  waitWindowMs: number
+  revision: number
+  recordStartedAt: number
   suspendedFromRung?: Rung | null
   suspendedReason?: string | null
   qualifiedVersion?: string | null
@@ -224,10 +294,27 @@ export interface ApproveOptions {
   expectedDigest?: string
 }
 
+export interface SetTrustLevelInput {
+  rung: Rung
+  waitWindowMs?: number
+  expectedRevision?: number
+  actor: string
+  source?: string
+  reason?: string
+  relatedActionId?: string
+}
+
+export interface ShouldHaveAskedResult {
+  action: Action
+  envelope: TrustEnvelope
+  alreadyRecorded: boolean
+  movedTo: Rung | null
+}
+
 export interface DispatchResult {
   action: Action
   alreadyProcessed?: boolean
-  convertedToAskFirst?: boolean
+  convertedToAlwaysAsk?: boolean
 }
 
 export interface ReportSignal {
@@ -272,9 +359,18 @@ export interface TrustStore {
   listEnvelopes(tenant?: string): Promise<TrustEnvelope[]>
 
   getAction(id: string): Promise<Action | undefined>
-  findActionByProposalKey?(tenant: string, actor: string, proposalKey: string): Promise<Action | undefined>
+  findActionByProposalKey?(
+    tenant: string,
+    actor: string,
+    proposalKey: string,
+  ): Promise<Action | undefined>
   saveAction(action: Action): Promise<void>
-  listActions(filter?: { tenant?: string; status?: ActionStatus; envelopeId?: string; grantId?: string }): Promise<Action[]>
+  listActions(filter?: {
+    tenant?: string
+    status?: ActionStatus
+    envelopeId?: string
+    grantId?: string
+  }): Promise<Action[]>
 }
 
 export class UncertainExecutionError extends Error {
@@ -282,5 +378,13 @@ export class UncertainExecutionError extends Error {
   constructor(message: string) {
     super(message)
     this.name = 'UncertainExecutionError'
+  }
+}
+
+export class PreconditionRefusedError extends Error {
+  readonly preconditionRefused = true
+  constructor(message: string) {
+    super(message)
+    this.name = 'PreconditionRefusedError'
   }
 }

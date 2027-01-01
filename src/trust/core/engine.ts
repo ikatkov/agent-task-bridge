@@ -3,30 +3,42 @@ import {
   matchRule,
   minRung,
   nextRungOnLadder,
+  normalizeRung,
   rungIndex,
   validateGrant,
 } from './policy.ts'
 import { MemoryStore } from './store.ts'
 import {
+  AUTOMATIC_APPROVAL_SOURCES,
+  DEFAULT_ACCEPT_MOST_MIN_SPAN_MS,
+  DEFAULT_ACCEPT_MOST_PROMOTE_AFTER,
+  DEFAULT_FAMILIARITY_EXAMPLES,
+  DEFAULT_WAIT_WINDOW_MS,
+  RUNG_ORDER,
   TERMINAL_STATUSES,
   type Action,
   type ActionAdapter,
   type ActionEvent,
   type ActionStatus,
+  type ApprovalSource,
   type ApproveOptions,
   type Caller,
   type CancelResult,
   type CapabilityRule,
   type Clock,
+  type DecisionBasis,
   type DispatchResult,
   type Grant,
   type Notification,
   type Notifier,
   type PreparedAction,
+  type PromotionCandidate,
   type ProposeResult,
   type ReconcileInput,
   type ReportSignal,
   type Rung,
+  type SetTrustLevelInput,
+  type ShouldHaveAskedResult,
   type TrustEnvelope,
   type TrustStore,
 } from './types.ts'
@@ -39,8 +51,42 @@ export interface TrustEngineOptions {
   adapters?: ActionAdapter[]
   defaultRule?: CapabilityRule
   defaultPromoteAfter?: number
+  defaultAcceptMostPromoteAfter?: number
+  defaultAcceptMostMinSpanMs?: number
+  defaultFamiliarityThreshold?: number
   defaultWaitWindowMs?: number
   defaultExpiresAfterMs?: number
+}
+
+export interface LearnedPatternSummary {
+  patternKey: string
+  patternFields?: Record<string, unknown>
+  examples: string[]
+  count: number
+  needed: number
+  familiar: boolean
+  corrected: boolean
+}
+
+const EARNED_BY: Partial<Record<Rung, ApprovalSource>> = {
+  always_ask: 'human',
+  wait_then_act: 'wait_then_act',
+  accept_most: 'accept_most',
+}
+
+const SUGGESTION_REASONS: Record<Exclude<Rung, 'autonomous'>, readonly string[]> = {
+  always_ask: [
+    "you approved this agent's changes, and they ran as intended",
+    'none was rejected, stopped, or blocked',
+  ],
+  wait_then_act: [
+    "this agent's changes ran as intended",
+    'none was stopped or should have asked you',
+  ],
+  accept_most: [
+    "this agent's changes ran as intended for more than a day",
+    'none was stopped or should have asked you',
+  ],
 }
 
 function canonicalize(value: unknown): unknown {
@@ -70,7 +116,13 @@ function mapStatusToOutcome(status: ActionStatus): ProposeResult['outcome'] {
   if (status === 'completed') return 'executed'
   if (status === 'unknown_outcome') return 'unknown_outcome'
   if (status === 'held') return 'held'
-  if (status === 'cancelled' || status === 'denied' || status === 'rejected' || status === 'vetoed' || status === 'expired') {
+  if (
+    status === 'cancelled' ||
+    status === 'denied' ||
+    status === 'rejected' ||
+    status === 'vetoed' ||
+    status === 'expired'
+  ) {
     return 'denied'
   }
   return 'failed'
@@ -84,6 +136,9 @@ export class TrustEngine {
   private readonly adapters = new Map<string, ActionAdapter>()
   private readonly defaultRule?: CapabilityRule
   private readonly defaultPromoteAfter: number
+  private readonly defaultAcceptMostPromoteAfter: number
+  private readonly defaultAcceptMostMinSpanMs: number
+  private readonly defaultFamiliarityThreshold: number
   private readonly defaultWaitWindowMs: number
   private readonly defaultExpiresAfterMs: number
 
@@ -98,8 +153,14 @@ export class TrustEngine {
     this.rules = [...(options.rules ?? [])]
     this.defaultRule = options.defaultRule
     this.defaultPromoteAfter = options.defaultPromoteAfter ?? 3
-    this.defaultWaitWindowMs = options.defaultWaitWindowMs ?? 15 * 60_000
-    this.defaultExpiresAfterMs = options.defaultExpiresAfterMs ?? 24 * 60 * 60_000
+    this.defaultAcceptMostPromoteAfter =
+      options.defaultAcceptMostPromoteAfter ?? DEFAULT_ACCEPT_MOST_PROMOTE_AFTER
+    this.defaultAcceptMostMinSpanMs =
+      options.defaultAcceptMostMinSpanMs ?? DEFAULT_ACCEPT_MOST_MIN_SPAN_MS
+    this.defaultFamiliarityThreshold =
+      options.defaultFamiliarityThreshold ?? DEFAULT_FAMILIARITY_EXAMPLES
+    this.defaultWaitWindowMs = options.defaultWaitWindowMs ?? DEFAULT_WAIT_WINDOW_MS
+    this.defaultExpiresAfterMs = options.defaultExpiresAfterMs ?? 72 * 60 * 60_000
     for (const adapter of options.adapters ?? []) {
       this.registerAdapter(adapter)
     }
@@ -156,6 +217,8 @@ export class TrustEngine {
     allowedTools?: string[]
     allowedRules?: string[]
     ceilingRung?: Rung | 'forbid'
+    defaultRung?: Rung
+    waitWindowMs?: number
     expiresAt?: number
   }): Promise<Grant> {
     const grant: Grant = {
@@ -167,6 +230,8 @@ export class TrustEngine {
       allowedTools: input.allowedTools ? [...input.allowedTools] : undefined,
       allowedRules: input.allowedRules ? [...input.allowedRules] : undefined,
       ceilingRung: input.ceilingRung,
+      defaultRung: input.defaultRung,
+      waitWindowMs: input.waitWindowMs,
       createdAt: this.clock.now(),
       expiresAt: input.expiresAt,
     }
@@ -206,7 +271,6 @@ export class TrustEngine {
       grant.revokedReason = reason
       await this.store.saveGrant(grant)
     }
-    // Cancel all currently held actions bound to this grant immediately.
     const held = await this.store.listActions({ grantId, status: 'held' })
     for (const action of held) {
       await this.serializeAction(action.id, async () => {
@@ -258,13 +322,20 @@ export class TrustEngine {
           await this.store.saveAction(fresh)
           return
         }
-        if (grant.ceilingRung === 'ask_first' && fresh.supervisionRung === 'wait_then_act') {
-          fresh.supervisionRung = 'ask_first'
+        if (grant.ceilingRung === 'always_ask' && fresh.supervisionRung === 'wait_then_act') {
+          fresh.supervisionRung = 'always_ask'
           fresh.eligibleAfter = null
           fresh.updatedAt = now
+          fresh.decisionBasis = {
+            ...(fresh.decisionBasis ?? { outcome: 'ask', kind: 'ask' }),
+            outcome: 'ask',
+            kind: 'ask',
+            reason: 'always_ask',
+            withdrawnReason: reason,
+          }
           fresh.events.push({
             at: now,
-            type: 'converted_to_ask_first',
+            type: 'converted_to_always_ask',
             attester: 'system',
             actor,
             detail: reason,
@@ -289,6 +360,8 @@ export class TrustEngine {
           if (rungIndex(env.currentRung) > capIdx) {
             const prev = env.currentRung
             env.currentRung = grant.ceilingRung
+            env.revision += 1
+            env.recordStartedAt = now
             env.cleanStreak = 0
             env.qualifyingKeys = []
             env.qualifyingActionIds = []
@@ -334,10 +407,12 @@ export class TrustEngine {
       return existing
     }
     const now = this.clock.now()
-    const ruleCeiling = rule.ceilingRung ?? rule.startRung ?? 'ask_first'
+    const ruleCeiling = rule.ceilingRung ?? rule.startRung ?? 'autonomous'
     const grantCap = grant?.ceilingRung && grant.ceilingRung !== 'forbid' ? grant.ceilingRung : undefined
     const ceiling = grantCap ? minRung(ruleCeiling, grantCap) : ruleCeiling
-    const start = minRung(rule.startRung ?? 'ask_first', ceiling)
+    const desiredStart = grant?.defaultRung ?? rule.startRung ?? 'always_ask'
+    const start = minRung(desiredStart, ceiling)
+    const waitWindowMs = grant?.waitWindowMs ?? rule.waitWindowMs ?? this.defaultWaitWindowMs
     const created: TrustEnvelope = {
       id,
       tenant: caller.tenant,
@@ -348,6 +423,9 @@ export class TrustEngine {
       tool: rule.tool,
       state: 'active',
       currentRung: start,
+      waitWindowMs,
+      revision: 0,
+      recordStartedAt: now,
       suspendedFromRung: null,
       suspendedReason: null,
       qualifiedVersion: caller.agentVersion ?? null,
@@ -358,18 +436,241 @@ export class TrustEngine {
       restoreCandidate: null,
       createdAt: now,
       updatedAt: now,
-      events: [{ at: now, type: 'created', toRung: start }],
+      events: [{ at: now, type: 'created', toRung: start, toWindowMs: waitWindowMs }],
     }
     await this.store.saveEnvelope(created)
     return created
   }
 
+  private computeLiveSuggestion(
+    envelope: TrustEnvelope,
+    rule: CapabilityRule | undefined,
+    grant: Grant | undefined,
+    now: number,
+  ): PromotionCandidate | null {
+    if (!rule || rule.effect === 'forbid' || envelope.state !== 'active') return null
+    if (envelope.currentRung === 'autonomous') return null
+    const next = nextRungOnLadder(rule, envelope.currentRung, grant?.ceilingRung)
+    if (!next) return null
+    const threshold =
+      envelope.currentRung === 'accept_most'
+        ? (rule.acceptMostPromoteAfter ?? this.defaultAcceptMostPromoteAfter)
+        : (rule.promoteAfter ?? this.defaultPromoteAfter)
+    if (envelope.cleanStreak < threshold) return null
+    if (envelope.currentRung === 'accept_most') {
+      const minSpan = rule.acceptMostMinSpanMs ?? this.defaultAcceptMostMinSpanMs
+      if (now - envelope.recordStartedAt < minSpan) return null
+    }
+    return {
+      nextRung: next,
+      qualifyingCount: envelope.cleanStreak,
+      actionIds: [...envelope.qualifyingActionIds],
+      reasons: [...SUGGESTION_REASONS[envelope.currentRung]],
+      createdAt: envelope.promotionCandidate?.createdAt ?? now,
+    }
+  }
+
+  private async hydrateLiveEnvelope(envelope: TrustEnvelope): Promise<TrustEnvelope> {
+    const rule = this.rules.find((r) => r.id === envelope.ruleId)
+    const grant = envelope.grantId ? await this.store.getGrant(envelope.grantId) : undefined
+    const suggestion = this.computeLiveSuggestion(envelope, rule, grant, this.clock.now())
+    return { ...envelope, promotionCandidate: suggestion }
+  }
+
   async getEnvelope(id: string): Promise<TrustEnvelope | undefined> {
-    return this.store.getEnvelope(id)
+    const env = await this.store.getEnvelope(id)
+    return env ? this.hydrateLiveEnvelope(env) : undefined
   }
 
   async listEnvelopes(tenant?: string): Promise<TrustEnvelope[]> {
-    return this.store.listEnvelopes(tenant)
+    const list = await this.store.listEnvelopes(tenant)
+    return Promise.all(list.map((env) => this.hydrateLiveEnvelope(env)))
+  }
+
+  async ensureEnvelope(
+    caller: Caller,
+    ruleId: string,
+    scopeKey?: string | null,
+    initial?: { rung?: Rung; waitWindowMs?: number },
+  ): Promise<TrustEnvelope> {
+    const rule = this.rules.find((r) => r.id === ruleId)
+    if (!rule) throw new Error(`Rule not found: ${ruleId}`)
+    const grant = caller.grantId ? await this.store.getGrant(caller.grantId) : undefined
+    const effectiveGrant =
+      initial && (initial.rung || initial.waitWindowMs)
+        ? {
+            ...(grant ?? {
+              grantId: caller.grantId ?? caller.actor,
+              token: '',
+              tenant: caller.tenant,
+              actor: caller.actor,
+              createdAt: this.clock.now(),
+            }),
+            defaultRung: initial.rung ?? grant?.defaultRung,
+            waitWindowMs: initial.waitWindowMs ?? grant?.waitWindowMs,
+          }
+        : grant
+    const env = await this.getOrCreateEnvelope(caller, rule, scopeKey, effectiveGrant)
+    return this.hydrateLiveEnvelope(env)
+  }
+
+  async getLearnedPatterns(envelopeId: string): Promise<LearnedPatternSummary[]> {
+    const env = await this.store.getEnvelope(envelopeId)
+    if (!env) return []
+    const rule = this.rules.find((r) => r.id === env.ruleId)
+    const needed = rule?.familiarityThreshold ?? this.defaultFamiliarityThreshold
+    const verifyRequired = Boolean(rule?.verifyRequired)
+    const actions = (await this.store.listActions({ envelopeId })).sort(
+      (a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id),
+    )
+
+    const byPattern = new Map<
+      string,
+      {
+        fields?: Record<string, unknown>
+        dedupKeys: Set<string>
+        examples: string[]
+        corrected: boolean
+      }
+    >()
+
+    const latestObjectionByPattern = new Map<string, number>()
+    for (const a of actions) {
+      if (
+        a.status === 'rejected' ||
+        a.status === 'vetoed' ||
+        a.status === 'failed' ||
+        a.objectedAt != null ||
+        a.shouldHaveAsked != null
+      ) {
+        const pk = a.spec.patternKey || a.spec.ruleId
+        const at = a.objectedAt ?? a.updatedAt
+        const prev = latestObjectionByPattern.get(pk)
+        if (prev === undefined || at > prev) latestObjectionByPattern.set(pk, at)
+      }
+    }
+
+    for (const a of actions) {
+      const pk = a.spec.patternKey || a.spec.ruleId
+      let entry = byPattern.get(pk)
+      if (!entry) {
+        entry = { fields: a.spec.patternFields, dedupKeys: new Set(), examples: [], corrected: false }
+        byPattern.set(pk, entry)
+      } else if (a.spec.patternFields) {
+        entry.fields = a.spec.patternFields
+      }
+
+      if (
+        a.status === 'rejected' ||
+        a.status === 'vetoed' ||
+        a.status === 'failed' ||
+        a.objectedAt != null ||
+        a.shouldHaveAsked != null
+      ) {
+        entry.dedupKeys.clear()
+        entry.examples = []
+        entry.corrected = true
+        continue
+      }
+
+      const latestObj = latestObjectionByPattern.get(pk)
+      if (latestObj !== undefined && a.createdAt < latestObj) {
+        entry.corrected = true
+        continue
+      }
+
+      const verifiedOk = !verifyRequired || a.verification?.status === 'verified'
+      if (
+        a.status === 'completed' &&
+        verifiedOk &&
+        (a.approvalSource === 'human' || a.approvalSource === 'wait_then_act')
+      ) {
+        if (!entry.dedupKeys.has(a.spec.dedupKey)) {
+          entry.dedupKeys.add(a.spec.dedupKey)
+          entry.examples.push(a.id)
+        }
+      }
+    }
+
+    return [...byPattern.entries()].map(([patternKey, entry]) => ({
+      patternKey,
+      patternFields: entry.fields,
+      examples: entry.examples,
+      count: entry.examples.length,
+      needed,
+      familiar: entry.examples.length >= needed,
+      corrected: entry.corrected && entry.examples.length < needed,
+    }))
+  }
+
+  private async evaluateFamiliarity(
+    envelope: TrustEnvelope,
+    rule: CapabilityRule,
+    patternKey: string,
+  ): Promise<{ examples: string[]; corrected: boolean; needed: number }> {
+    const needed = rule.familiarityThreshold ?? this.defaultFamiliarityThreshold
+    const verifyRequired = Boolean(rule.verifyRequired)
+    const actions = (await this.store.listActions({ envelopeId: envelope.id }))
+      .filter((a) => (a.spec.patternKey || a.spec.ruleId) === patternKey)
+      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+
+    let latestObjectionAt: number | null = null
+    for (const a of actions) {
+      if (
+        a.status === 'rejected' ||
+        a.status === 'vetoed' ||
+        a.status === 'failed' ||
+        a.objectedAt != null ||
+        a.shouldHaveAsked != null
+      ) {
+        const at = a.objectedAt ?? a.updatedAt
+        if (latestObjectionAt === null || at > latestObjectionAt) latestObjectionAt = at
+      }
+    }
+
+    const dedupKeys = new Set<string>()
+    let examples: string[] = []
+    let corrected = false
+
+    for (const a of actions) {
+      if (
+        a.status === 'rejected' ||
+        a.status === 'vetoed' ||
+        a.status === 'failed' ||
+        a.objectedAt != null ||
+        a.shouldHaveAsked != null
+      ) {
+        dedupKeys.clear()
+        examples = []
+        corrected = true
+        continue
+      }
+      if (latestObjectionAt !== null && a.createdAt < latestObjectionAt) {
+        corrected = true
+        continue
+      }
+      const verifiedOk = !verifyRequired || a.verification?.status === 'verified'
+      if (
+        a.status === 'completed' &&
+        verifiedOk &&
+        (a.approvalSource === 'human' || a.approvalSource === 'wait_then_act')
+      ) {
+        if (!dedupKeys.has(a.spec.dedupKey)) {
+          dedupKeys.add(a.spec.dedupKey)
+          examples.push(a.id)
+        }
+      }
+    }
+
+    return { examples, corrected, needed }
+  }
+
+  private resetRungRecord(envelope: TrustEnvelope, now: number): void {
+    envelope.recordStartedAt = now
+    envelope.cleanStreak = 0
+    envelope.qualifyingKeys = []
+    envelope.qualifyingActionIds = []
+    envelope.promotionCandidate = null
   }
 
   private async suspendEnvelopeForDrift(
@@ -378,12 +679,8 @@ export class TrustEngine {
     now: number,
   ): Promise<void> {
     if (envelope.state === 'suspended') return
-    if (envelope.currentRung === 'ask_first') {
-      // No earned autonomy above ask_first to suspend; reset stale streak and update baseline.
-      envelope.cleanStreak = 0
-      envelope.qualifyingKeys = []
-      envelope.qualifyingActionIds = []
-      envelope.promotionCandidate = null
+    if (envelope.currentRung === 'always_ask') {
+      this.resetRungRecord(envelope, now)
       envelope.qualifiedVersion = newVersion
       envelope.updatedAt = now
       envelope.events.push({
@@ -404,7 +701,7 @@ export class TrustEngine {
       at: now,
       type: 'suspended',
       fromRung: envelope.currentRung,
-      toRung: 'ask_first',
+      toRung: 'always_ask',
       detail: envelope.suspendedReason,
     })
     await this.store.saveEnvelope(envelope)
@@ -422,34 +719,58 @@ export class TrustEngine {
     actor: string,
     reason: string,
     now: number,
+    targetRung: Rung = 'always_ask',
+    source?: string,
+    relatedActionId?: string,
   ): Promise<void> {
     const prev = envelope.currentRung
     envelope.state = 'active'
-    envelope.currentRung = 'ask_first'
+    envelope.currentRung = targetRung
+    envelope.revision += 1
     envelope.suspendedFromRung = null
     envelope.suspendedReason = null
-    envelope.cleanStreak = 0
-    envelope.qualifyingKeys = []
-    envelope.qualifyingActionIds = []
-    envelope.promotionCandidate = null
     envelope.restoreCandidate = null
+    this.resetRungRecord(envelope, now)
     envelope.updatedAt = now
     envelope.events.push({
       at: now,
-      type: 'demoted',
+      type: source === 'should_have_asked' ? 'should_have_asked' : 'demoted',
       actor,
+      source,
       fromRung: prev,
-      toRung: 'ask_first',
+      toRung: targetRung,
+      fromWindowMs: envelope.waitWindowMs,
+      toWindowMs: envelope.waitWindowMs,
       detail: reason,
+      relatedActionId,
     })
     await this.store.saveEnvelope(envelope)
-    await this.convertInFlightWaitActions(envelope.id, now, `step_down: ${reason}`)
+    if (rungIndex(targetRung) < rungIndex('wait_then_act')) {
+      await this.convertInFlightWaitActions(envelope.id, now, `step_down: ${reason}`)
+    }
     await this.notify({
       type: 'step_down',
       tenant: envelope.tenant,
       envelopeId: envelope.id,
-      summary: `${envelope.actor} stepped down to ask_first on ${envelope.ruleId}: ${reason}`,
+      summary: `${envelope.actor} moved down to ${targetRung} on ${envelope.ruleId}: ${reason}`,
     })
+  }
+
+  private async recordObjection(
+    envelope: TrustEnvelope,
+    actor: string,
+    reason: string,
+    now: number,
+  ): Promise<void> {
+    this.resetRungRecord(envelope, now)
+    envelope.updatedAt = now
+    envelope.events.push({
+      at: now,
+      type: 'record_reset',
+      actor,
+      detail: reason,
+    })
+    await this.store.saveEnvelope(envelope)
   }
 
   private async convertInFlightWaitActions(envelopeId: string, now: number, reason: string): Promise<void> {
@@ -459,12 +780,19 @@ export class TrustEngine {
       await this.serializeAction(action.id, async () => {
         const fresh = await this.store.getAction(action.id)
         if (!fresh || fresh.status !== 'held' || fresh.supervisionRung !== 'wait_then_act') return
-        fresh.supervisionRung = 'ask_first'
+        fresh.supervisionRung = 'always_ask'
         fresh.eligibleAfter = null
         fresh.updatedAt = now
+        fresh.decisionBasis = {
+          ...(fresh.decisionBasis ?? { outcome: 'ask', kind: 'ask' }),
+          outcome: 'ask',
+          kind: 'ask',
+          reason: 'always_ask',
+          withdrawnReason: reason,
+        }
         fresh.events.push({
           at: now,
-          type: 'converted_to_ask_first',
+          type: 'converted_to_always_ask',
           attester: 'system',
           detail: reason,
         })
@@ -476,8 +804,8 @@ export class TrustEngine {
   async stepDown(envelopeId: string, actor: string, reason = 'manual_step_down'): Promise<TrustEnvelope> {
     const envelope = await this.store.getEnvelope(envelopeId)
     if (!envelope) throw new Error(`Unknown envelope: ${envelopeId}`)
-    await this.demoteEnvelope(envelope, actor, reason, this.clock.now())
-    return (await this.store.getEnvelope(envelopeId))!
+    await this.demoteEnvelope(envelope, actor, reason, this.clock.now(), 'always_ask', 'manual_step_down')
+    return (await this.getEnvelope(envelopeId))!
   }
 
   async blockEnvelope(envelopeId: string, actor: string, reason = 'blocked_by_operator'): Promise<TrustEnvelope> {
@@ -486,21 +814,19 @@ export class TrustEngine {
     const now = this.clock.now()
     const prev = envelope.currentRung
     envelope.state = 'blocked'
-    envelope.currentRung = 'ask_first'
+    envelope.currentRung = 'always_ask'
+    envelope.revision += 1
     envelope.suspendedFromRung = null
     envelope.suspendedReason = reason
-    envelope.cleanStreak = 0
-    envelope.qualifyingKeys = []
-    envelope.qualifyingActionIds = []
-    envelope.promotionCandidate = null
     envelope.restoreCandidate = null
+    this.resetRungRecord(envelope, now)
     envelope.updatedAt = now
     envelope.events.push({
       at: now,
       type: 'blocked',
       actor,
       fromRung: prev,
-      toRung: 'ask_first',
+      toRung: 'always_ask',
       detail: reason,
     })
     await this.store.saveEnvelope(envelope)
@@ -523,7 +849,7 @@ export class TrustEngine {
         await this.store.saveAction(fresh)
       })
     }
-    return envelope
+    return (await this.getEnvelope(envelopeId))!
   }
 
   async unblockEnvelope(envelopeId: string, actor: string, reason = 'unblocked_by_operator'): Promise<TrustEnvelope> {
@@ -531,27 +857,25 @@ export class TrustEngine {
     if (!envelope) throw new Error(`Unknown envelope: ${envelopeId}`)
     const now = this.clock.now()
     envelope.state = 'active'
-    envelope.currentRung = 'ask_first'
+    envelope.currentRung = 'always_ask'
+    envelope.revision += 1
     envelope.suspendedFromRung = null
     envelope.suspendedReason = null
-    envelope.cleanStreak = 0
-    envelope.qualifyingKeys = []
-    envelope.qualifyingActionIds = []
-    envelope.promotionCandidate = null
     envelope.restoreCandidate = null
+    this.resetRungRecord(envelope, now)
     envelope.updatedAt = now
     envelope.events.push({
       at: now,
       type: 'unblocked',
       actor,
-      toRung: 'ask_first',
+      toRung: 'always_ask',
       detail: reason,
     })
     await this.store.saveEnvelope(envelope)
-    return envelope
+    return (await this.getEnvelope(envelopeId))!
   }
 
-  async setRung(envelopeId: string, rung: Rung, actor: string, reason = 'manual_set_rung'): Promise<TrustEnvelope> {
+  async setTrustLevel(envelopeId: string, input: SetTrustLevelInput): Promise<TrustEnvelope> {
     const envelope = await this.store.getEnvelope(envelopeId)
     if (!envelope) throw new Error(`Unknown envelope: ${envelopeId}`)
     const rule = this.rules.find((r) => r.id === envelope.ruleId)
@@ -559,120 +883,165 @@ export class TrustEngine {
     if (rule.effect === 'forbid') throw new Error(`Rule ${rule.id} is forbidden`)
     const grant = envelope.grantId ? await this.store.getGrant(envelope.grantId) : undefined
     if (grant?.ceilingRung === 'forbid') throw new Error(`Grant ceiling forbids ${rule.id}`)
-    const ruleCeiling = rule.ceilingRung ?? rule.startRung ?? 'ask_first'
+
+    const nextRung = normalizeRung(input.rung)
+    const ruleCeiling = rule.ceilingRung ?? rule.startRung ?? 'autonomous'
     const ceiling = grant?.ceilingRung ? minRung(ruleCeiling, grant.ceilingRung) : ruleCeiling
-    if (rungIndex(rung) > rungIndex(ceiling)) {
-      throw new Error(`Requested rung ${rung} exceeds ceiling ${ceiling}`)
+    if (rungIndex(nextRung) > rungIndex(ceiling)) {
+      throw new Error(`Requested rung ${nextRung} exceeds ceiling ${ceiling}`)
     }
+
+    const nextWindowMs =
+      input.waitWindowMs !== undefined && input.waitWindowMs > 0
+        ? input.waitWindowMs
+        : envelope.waitWindowMs
+
+    if (
+      input.expectedRevision !== undefined &&
+      input.expectedRevision !== envelope.revision
+    ) {
+      throw new Error('revision_conflict')
+    }
+
+    const modeChanged = nextRung !== envelope.currentRung || envelope.state !== 'active'
+    const windowChanged = nextWindowMs !== envelope.waitWindowMs
+    if (!modeChanged && !windowChanged) {
+      return (await this.getEnvelope(envelopeId))!
+    }
+
     const now = this.clock.now()
-    const prev = envelope.currentRung
-    const lowered = rungIndex(rung) < rungIndex(prev)
+    const prevRung = envelope.currentRung
+    const prevWindowMs = envelope.waitWindowMs
+    const lowered = rungIndex(nextRung) < rungIndex(prevRung)
+
     envelope.state = 'active'
-    envelope.currentRung = rung
+    envelope.currentRung = nextRung
+    envelope.waitWindowMs = nextWindowMs
+    envelope.revision += 1
     envelope.suspendedFromRung = null
     envelope.suspendedReason = null
-    envelope.promotionCandidate = null
     envelope.restoreCandidate = null
-    if (lowered) {
-      envelope.cleanStreak = 0
-      envelope.qualifyingKeys = []
-      envelope.qualifyingActionIds = []
+    if (modeChanged) {
+      this.resetRungRecord(envelope, now)
     }
     envelope.updatedAt = now
     envelope.events.push({
       at: now,
-      type: 'rung_set_manually',
-      actor,
-      fromRung: prev,
-      toRung: rung,
-      detail: reason,
+      type: modeChanged ? 'trust_level_changed' : 'wait_window_changed',
+      actor: input.actor,
+      source: input.source ?? 'settings_review',
+      fromRung: prevRung,
+      toRung: nextRung,
+      fromWindowMs: prevWindowMs,
+      toWindowMs: nextWindowMs,
+      detail: input.reason,
+      relatedActionId: input.relatedActionId,
     })
     await this.store.saveEnvelope(envelope)
-    if (rung === 'ask_first') {
-      await this.convertInFlightWaitActions(envelope.id, now, reason)
+    if (lowered && rungIndex(nextRung) < rungIndex('wait_then_act')) {
+      await this.convertInFlightWaitActions(
+        envelope.id,
+        now,
+        input.reason || 'trust_lowered_to_always_ask',
+      )
     }
-    return envelope
+    return (await this.getEnvelope(envelopeId))!
+  }
+
+  async setRung(
+    envelopeId: string,
+    rung: Rung,
+    actor: string,
+    reason = 'manual_set_rung',
+    waitWindowMs?: number,
+  ): Promise<TrustEnvelope> {
+    return this.setTrustLevel(envelopeId, { rung, waitWindowMs, actor, reason })
   }
 
   async confirmStepUp(envelopeId: string, approver: string): Promise<TrustEnvelope> {
-    const envelope = await this.store.getEnvelope(envelopeId)
-    if (!envelope) throw new Error(`Unknown envelope: ${envelopeId}`)
-    if (envelope.state === 'blocked') {
+    const rawEnvelope = await this.store.getEnvelope(envelopeId)
+    if (!rawEnvelope) throw new Error(`Unknown envelope: ${envelopeId}`)
+    if (rawEnvelope.state === 'blocked') {
       throw new Error(`Envelope ${envelopeId} is blocked`)
     }
-    const rule = this.rules.find((r) => r.id === envelope.ruleId)
+    const rule = this.rules.find((r) => r.id === rawEnvelope.ruleId)
     if (!rule || rule.effect === 'forbid') {
-      throw new Error(`Rule ${envelope.ruleId} is forbidden or missing`)
+      throw new Error(`Rule ${rawEnvelope.ruleId} is forbidden or missing`)
     }
-    const grant = envelope.grantId ? await this.store.getGrant(envelope.grantId) : undefined
+    const grant = rawEnvelope.grantId ? await this.store.getGrant(rawEnvelope.grantId) : undefined
     if (grant?.ceilingRung === 'forbid') {
-      throw new Error(`Grant ceiling forbids stepping up ${envelope.ruleId}`)
+      throw new Error(`Grant ceiling forbids stepping up ${rawEnvelope.ruleId}`)
     }
     const now = this.clock.now()
-    const ruleCeiling = rule.ceilingRung ?? rule.startRung ?? 'ask_first'
+    const ruleCeiling = rule.ceilingRung ?? rule.startRung ?? 'autonomous'
     const ceiling = grant?.ceilingRung ? minRung(ruleCeiling, grant.ceilingRung) : ruleCeiling
 
-    if (envelope.state === 'suspended') {
-      if (!envelope.restoreCandidate) {
+    if (rawEnvelope.state === 'suspended') {
+      if (!rawEnvelope.restoreCandidate) {
         throw new Error(`Envelope ${envelopeId} is suspended and has no verified restore run yet`)
       }
-      const target = minRung(ceiling, envelope.restoreCandidate.targetRung)
-      const prev = envelope.currentRung
-      envelope.state = 'active'
-      envelope.currentRung = target
-      envelope.suspendedFromRung = null
-      envelope.suspendedReason = null
-      if (envelope.restoreCandidate.newVersion) {
-        envelope.qualifiedVersion = envelope.restoreCandidate.newVersion
+      const target = minRung(ceiling, rawEnvelope.restoreCandidate.targetRung)
+      const prev = rawEnvelope.currentRung
+      rawEnvelope.state = 'active'
+      rawEnvelope.currentRung = target
+      rawEnvelope.revision += 1
+      rawEnvelope.recordStartedAt = now
+      rawEnvelope.suspendedFromRung = null
+      rawEnvelope.suspendedReason = null
+      if (rawEnvelope.restoreCandidate.newVersion) {
+        rawEnvelope.qualifiedVersion = rawEnvelope.restoreCandidate.newVersion
       }
-      envelope.restoreCandidate = null
-      envelope.updatedAt = now
-      envelope.events.push({
+      rawEnvelope.restoreCandidate = null
+      rawEnvelope.updatedAt = now
+      rawEnvelope.events.push({
         at: now,
         type: 'restored',
         actor: approver,
         fromRung: prev,
         toRung: target,
-        detail: `restored after clean verified run on version ${envelope.qualifiedVersion ?? 'unknown'}`,
+        detail: `restored after clean verified run on version ${rawEnvelope.qualifiedVersion ?? 'unknown'}`,
       })
-      await this.store.saveEnvelope(envelope)
-      return envelope
+      await this.store.saveEnvelope(rawEnvelope)
+      return (await this.getEnvelope(envelopeId))!
     }
 
-    if (!envelope.promotionCandidate) {
+    const suggestion = this.computeLiveSuggestion(rawEnvelope, rule, grant, now)
+    if (!suggestion) {
       throw new Error(`Envelope ${envelopeId} is not ready for promotion`)
     }
-    const target = minRung(ceiling, envelope.promotionCandidate.nextRung)
-    if (rungIndex(target) <= rungIndex(envelope.currentRung)) {
-      envelope.promotionCandidate = null
-      envelope.updatedAt = now
-      await this.store.saveEnvelope(envelope)
-      throw new Error(`Policy ceiling ${ceiling} does not allow stepping up from ${envelope.currentRung}`)
+    const target = minRung(ceiling, suggestion.nextRung)
+    if (rungIndex(target) <= rungIndex(rawEnvelope.currentRung)) {
+      rawEnvelope.promotionCandidate = null
+      rawEnvelope.updatedAt = now
+      await this.store.saveEnvelope(rawEnvelope)
+      throw new Error(
+        `Policy ceiling ${ceiling} does not allow stepping up from ${rawEnvelope.currentRung}`,
+      )
     }
-    const prev = envelope.currentRung
-    envelope.currentRung = target
-    envelope.cleanStreak = 0
-    envelope.qualifyingKeys = []
-    envelope.qualifyingActionIds = []
-    envelope.promotionCandidate = null
-    envelope.updatedAt = now
-    envelope.events.push({
+    const prev = rawEnvelope.currentRung
+    rawEnvelope.currentRung = target
+    rawEnvelope.revision += 1
+    this.resetRungRecord(rawEnvelope, now)
+    rawEnvelope.updatedAt = now
+    rawEnvelope.events.push({
       at: now,
       type: 'promoted',
       actor: approver,
+      source: 'suggestion',
       fromRung: prev,
       toRung: target,
+      fromWindowMs: rawEnvelope.waitWindowMs,
+      toWindowMs: rawEnvelope.waitWindowMs,
     })
-    await this.store.saveEnvelope(envelope)
-    return envelope
+    await this.store.saveEnvelope(rawEnvelope)
+    return (await this.getEnvelope(envelopeId))!
   }
 
-  // --- Actions: Propose, Approve, Reject, Veto, Tick, Report, Reconcile ---
+  // --- Actions: Propose, Approve, Release Now, Stop/Veto, Reject, Should Have Asked, Tick, Report, Reconcile ---
 
   async propose(caller: Caller, tool: string, args: Record<string, unknown>): Promise<ProposeResult> {
     const now = this.clock.now()
 
-    // 1. Validate grant if caller carries a grantId.
     let grant: Grant | undefined
     if (caller.grantId) {
       grant = await this.store.getGrant(caller.grantId)
@@ -683,10 +1052,16 @@ export class TrustEngine {
       }
     }
 
-    // 2. Locate adapter and prepare normalized facts/payload.
     const adapter = this.adapters.get(tool)
     if (!adapter) {
-      const denied = await this.createDeniedAction(caller, tool, args, 'unknown_tool', `Unknown tool: ${tool}`, now)
+      const denied = await this.createDeniedAction(
+        caller,
+        tool,
+        args,
+        'unknown_tool',
+        `Unknown tool: ${tool}`,
+        now,
+      )
       return { outcome: 'denied', action: denied, reason: `Unknown tool: ${tool}` }
     }
 
@@ -717,7 +1092,6 @@ export class TrustEngine {
       return { outcome: 'denied', action: denied, reason: prepared.invalidReason }
     }
 
-    // 2b. Optional caller-supplied proposal idempotency deduplication (before creating a duplicate held action).
     if (prepared.proposalKey) {
       const existing = await this.findByProposalKey(caller.tenant, caller.actor, prepared.proposalKey)
       if (existing) {
@@ -729,9 +1103,9 @@ export class TrustEngine {
       }
     }
 
-    // 3. Match ordered capability rule against adapter-derived facts (never agent labels).
     const rule = matchRule(this.rules, tool, prepared.facts, caller, this.defaultRule)
     const scopeKey = rule.scopeKey ? (rule.scopeKey(prepared.facts, caller) ?? null) : null
+    const patternKey = prepared.patternKey ?? scopeKey ?? rule.id
 
     if (grant) {
       const ruleCheck = validateGrant(grant, now, tool, rule.id, caller.tenant)
@@ -764,7 +1138,6 @@ export class TrustEngine {
       return { outcome: 'denied', action: denied, reason: `Forbidden by rule ${rule.id}` }
     }
 
-    // 4. Load envelope and check version drift deterministically.
     const envelope = await this.getOrCreateEnvelope(caller, rule, scopeKey, grant)
     if (
       envelope.state !== 'blocked' &&
@@ -800,7 +1173,6 @@ export class TrustEngine {
       return { outcome: 'denied', action: denied, reason }
     }
 
-    // 5. Build immutable action spec & digest.
     const actionId = `act_${crypto.randomUUID()}`
     const idempotencyKey = prepared.idempotencyKey ?? `idem_${actionId}`
     const dedupKey = prepared.dedupKey ?? actionId
@@ -811,6 +1183,8 @@ export class TrustEngine {
       facts: prepared.facts,
       summary: prepared.summary,
       preconditions: prepared.preconditions,
+      patternKey,
+      ...(prepared.patternFields ? { patternFields: prepared.patternFields } : {}),
       ...(prepared.proposalKey ? { proposalKey: prepared.proposalKey } : {}),
       idempotencyKey,
       dedupKey,
@@ -820,8 +1194,69 @@ export class TrustEngine {
     }
     const digest = await sha256Hex(JSON.stringify(canonicalize(specBase)))
     const expiresAt = now + (rule.expiresAfterMs ?? this.defaultExpiresAfterMs)
-    const waitMs = rule.waitWindowMs ?? this.defaultWaitWindowMs
-    const eligibleAfter = effective === 'wait_then_act' ? now + waitMs : null
+
+    // Determine exact admission decision based on the 4-step ladder.
+    let supervisionRung: Rung = effective
+    let eligibleAfter: number | null = null
+    let basis: DecisionBasis
+    let immediateSource: ApprovalSource | null = null
+
+    if (effective === 'autonomous') {
+      basis = { outcome: 'approve', kind: 'mode', patternKey }
+      immediateSource = 'autonomous'
+    } else if (effective === 'accept_most') {
+      const fam = await this.evaluateFamiliarity(envelope, rule, patternKey)
+      if (fam.examples.length >= fam.needed) {
+        basis = {
+          outcome: 'approve',
+          kind: 'learned',
+          patternKey,
+          examples: fam.examples.slice(-fam.needed),
+          needed: fam.needed,
+        }
+        immediateSource = 'accept_most'
+      } else {
+        supervisionRung = 'always_ask'
+        basis = {
+          outcome: 'ask',
+          kind: 'ask',
+          reason: fam.corrected ? 'corrected' : 'unfamiliar',
+          patternKey,
+          examples: fam.examples,
+          needed: fam.needed,
+        }
+      }
+    } else if (effective === 'wait_then_act') {
+      const waitMs = envelope.waitWindowMs ?? rule.waitWindowMs ?? this.defaultWaitWindowMs
+      const expiryMargin = Math.min(60_000, waitMs)
+      if (expiresAt <= now + waitMs + expiryMargin) {
+        supervisionRung = 'always_ask'
+        basis = {
+          outcome: 'ask',
+          kind: 'ask',
+          reason: 'review_expires',
+          patternKey,
+          windowMs: waitMs,
+        }
+      } else {
+        supervisionRung = 'wait_then_act'
+        eligibleAfter = now + waitMs
+        basis = {
+          outcome: 'queue',
+          kind: 'mode',
+          patternKey,
+          windowMs: waitMs,
+        }
+      }
+    } else {
+      supervisionRung = 'always_ask'
+      basis = {
+        outcome: 'ask',
+        kind: 'ask',
+        reason: envelope.state === 'suspended' ? 'suspended' : 'always_ask',
+        patternKey,
+      }
+    }
 
     const events: ActionEvent[] = [
       {
@@ -829,7 +1264,7 @@ export class TrustEngine {
         type: 'proposed',
         attester: 'system',
         actor: caller.actor,
-        detail: `${rule.id} -> ${effective}`,
+        detail: `${rule.id} -> ${effective} (${basis.outcome})`,
       },
     ]
 
@@ -839,42 +1274,50 @@ export class TrustEngine {
       envelopeId: envelope.id,
       spec: { ...specBase, digest },
       status: 'held',
-      supervisionRung: effective,
+      supervisionRung,
       createdAt: now,
       updatedAt: now,
       eligibleAfter,
       expiresAt,
       approvedBy: null,
       approvedAt: null,
+      approvalSource: null,
+      releasedBy: null,
+      releasedAt: null,
+      decisionBasis: basis,
+      shouldHaveAsked: null,
+      objectedAt: null,
       result: undefined,
       error: null,
       verification: null,
       events,
     }
 
-    if (effective === 'ask_first' || effective === 'wait_then_act') {
+    if (!immediateSource) {
       action.events.push({
         at: now,
-        type: effective === 'wait_then_act' ? 'held_wait_then_act' : 'held_ask_first',
+        type: supervisionRung === 'wait_then_act' ? 'held_wait_then_act' : 'held_always_ask',
         attester: 'system',
         detail: prepared.summary,
       })
       await this.store.saveAction(action)
       await this.notify({
-        type: effective === 'wait_then_act' ? 'wait_then_act' : 'held',
+        type: supervisionRung === 'wait_then_act' ? 'wait_then_act' : 'held',
         tenant: action.tenant,
         actionId: action.id,
         envelopeId: envelope.id,
         summary: prepared.summary,
       })
-      return { outcome: 'held', action, reason: `Requires ${effective}` }
+      return { outcome: 'held', action, reason: `Requires ${supervisionRung}` }
     }
 
-    // Immediate execution for act_and_report or auto.
     await this.store.saveAction(action)
-    const dispatched = await this.dispatch(action.id, { mode: 'immediate' })
+    const dispatched = await this.dispatch(action.id, {
+      mode: 'immediate',
+      approvalSource: immediateSource,
+    })
     const final = dispatched.action
-    if (effective === 'act_and_report') {
+    if (immediateSource === 'accept_most') {
       await this.notify({
         type: 'receipt',
         tenant: final.tenant,
@@ -883,17 +1326,11 @@ export class TrustEngine {
         summary: `${prepared.summary} -> ${final.status}`,
       })
     }
-    const outcome =
-      final.status === 'completed'
-        ? 'executed'
-        : final.status === 'unknown_outcome'
-          ? 'unknown_outcome'
-          : final.status === 'held'
-            ? 'held'
-            : final.status === 'cancelled' || final.status === 'denied'
-              ? 'denied'
-              : 'failed'
-    return { outcome, action: final, reason: final.error ?? undefined }
+    return {
+      outcome: mapStatusToOutcome(final.status),
+      action: final,
+      reason: final.error ?? undefined,
+    }
   }
 
   private async findByProposalKey(
@@ -907,7 +1344,11 @@ export class TrustEngine {
     }
     const all = await this.store.listActions({ tenant })
     for (const a of all) {
-      if (a.spec.caller.actor === actor && a.spec.proposalKey === proposalKey && a.status !== 'denied') {
+      if (
+        a.spec.caller.actor === actor &&
+        a.spec.proposalKey === proposalKey &&
+        a.status !== 'denied'
+      ) {
         return this.recoverIfOrphaned(a)
       }
     }
@@ -925,6 +1366,7 @@ export class TrustEngine {
     scopeKey?: string | null,
   ): Promise<Action> {
     const actionId = `act_${crypto.randomUUID()}`
+    const patternKey = prepared?.patternKey ?? scopeKey ?? ruleId
     const specBase = {
       tool,
       args,
@@ -932,6 +1374,8 @@ export class TrustEngine {
       facts: prepared?.facts ?? {},
       summary: prepared?.summary ?? `${tool} (denied)`,
       preconditions: prepared?.preconditions,
+      patternKey,
+      ...(prepared?.patternFields ? { patternFields: prepared.patternFields } : {}),
       ...(prepared?.proposalKey ? { proposalKey: prepared.proposalKey } : {}),
       idempotencyKey: `idem_${actionId}`,
       dedupKey: actionId,
@@ -953,6 +1397,12 @@ export class TrustEngine {
       expiresAt: null,
       approvedBy: null,
       approvedAt: null,
+      approvalSource: null,
+      releasedBy: null,
+      releasedAt: null,
+      decisionBasis: null,
+      shouldHaveAsked: null,
+      objectedAt: null,
       error: reason,
       verification: null,
       events: [
@@ -967,6 +1417,20 @@ export class TrustEngine {
   async approve(actionId: string, approver: string, options?: ApproveOptions): Promise<DispatchResult> {
     return this.dispatch(actionId, {
       mode: 'approval',
+      actor: approver,
+      expectedDigest: options?.expectedDigest,
+    })
+  }
+
+  // Exact-digest human release of a queued wait_then_act action: runs immediately and counts as
+  // wait_then_act evidence (matching sycamore-labs/ikatkov-progressive-trust).
+  async releaseNow(
+    actionId: string,
+    approver: string,
+    options?: ApproveOptions,
+  ): Promise<DispatchResult> {
+    return this.dispatch(actionId, {
+      mode: 'release',
       actor: approver,
       expectedDigest: options?.expectedDigest,
     })
@@ -1001,7 +1465,11 @@ export class TrustEngine {
     const held = await this.store.listActions({ status: 'held' })
     let earliest: number | null = null
     for (const a of held) {
-      if (a.supervisionRung === 'wait_then_act' && a.eligibleAfter !== undefined && a.eligibleAfter !== null) {
+      if (
+        a.supervisionRung === 'wait_then_act' &&
+        a.eligibleAfter !== undefined &&
+        a.eligibleAfter !== null
+      ) {
         if (earliest === null || a.eligibleAfter < earliest) earliest = a.eligibleAfter
       }
       if (a.expiresAt !== undefined && a.expiresAt !== null) {
@@ -1019,6 +1487,7 @@ export class TrustEngine {
       const now = this.clock.now()
       action.status = 'rejected'
       action.eligibleAfter = null
+      action.objectedAt = now
       action.updatedAt = now
       action.error = reason
       action.events.push({
@@ -1030,32 +1499,129 @@ export class TrustEngine {
       })
       await this.store.saveAction(action)
       const envelope = await this.store.getEnvelope(action.envelopeId)
-      if (envelope) await this.demoteEnvelope(envelope, reviewer, `action rejected: ${reason}`, now)
+      if (envelope) await this.recordObjection(envelope, reviewer, `action rejected: ${reason}`, now)
       return action
     })
   }
 
-  async veto(actionId: string, reviewer: string, reason = 'vetoed'): Promise<Action> {
+  // Stop a queued wait_then_act item before it runs: cancels delivery, restarts the rung record,
+  // and resets learned familiarity for this pattern (keeps current rung unless operator lowers it).
+  async stop(actionId: string, reviewer: string, reason = 'stopped'): Promise<Action> {
     return this.serializeAction(actionId, async () => {
       const action = await this.recoverIfOrphaned(await this.store.getAction(actionId))
       if (!action) throw new Error(`Unknown action: ${actionId}`)
+      if (action.status === 'executing' || action.status === 'unknown_outcome') {
+        throw new Error('too_late')
+      }
       if (action.status !== 'held') return action
       const now = this.clock.now()
       action.status = 'vetoed'
       action.eligibleAfter = null
+      action.objectedAt = now
       action.updatedAt = now
       action.error = reason
       action.events.push({
         at: now,
-        type: 'vetoed',
+        type: 'stopped',
         attester: 'human',
         actor: reviewer,
         detail: reason,
       })
       await this.store.saveAction(action)
       const envelope = await this.store.getEnvelope(action.envelopeId)
-      if (envelope) await this.demoteEnvelope(envelope, reviewer, `action vetoed: ${reason}`, now)
+      if (envelope) await this.recordObjection(envelope, reviewer, `queued action stopped: ${reason}`, now)
       return action
+    })
+  }
+
+  // Backwards-compatible alias for stop().
+  async veto(actionId: string, reviewer: string, reason = 'stopped'): Promise<Action> {
+    return this.stop(actionId, reviewer, reason)
+  }
+
+  // "Should have asked me" on a completed automatically-approved action: idempotent per action,
+  // restarts record + resets pattern familiarity, and moves envelope one rung below its approver
+  // if the envelope is currently at or above that rung.
+  async shouldHaveAsked(
+    actionId: string,
+    actor: string,
+    reason?: string,
+  ): Promise<ShouldHaveAskedResult> {
+    return this.serializeAction(actionId, async () => {
+      const action = await this.recoverIfOrphaned(await this.store.getAction(actionId))
+      if (!action) throw new Error(`Unknown action: ${actionId}`)
+      const envelope = await this.store.getEnvelope(action.envelopeId)
+      if (!envelope) throw new Error(`Unknown envelope: ${action.envelopeId}`)
+
+      if (action.shouldHaveAsked) {
+        return {
+          action,
+          envelope: await this.hydrateLiveEnvelope(envelope),
+          alreadyRecorded: true,
+          movedTo: action.shouldHaveAsked.toRung,
+        }
+      }
+
+      const approvedMode = action.approvalSource
+      if (
+        action.status !== 'completed' ||
+        !approvedMode ||
+        !AUTOMATIC_APPROVAL_SOURCES.includes(approvedMode as Rung)
+      ) {
+        throw new Error('cannot_say_should_have_asked')
+      }
+
+      const autoMode = approvedMode as Rung
+      const now = this.clock.now()
+      const lower = RUNG_ORDER[Math.max(0, rungIndex(autoMode) - 1)]
+      const fromRung = envelope.currentRung
+      const targetRung = rungIndex(fromRung) >= rungIndex(autoMode) ? lower : null
+
+      action.shouldHaveAsked = {
+        at: now,
+        actor,
+        approvedMode: autoMode,
+        fromRung,
+        toRung: targetRung,
+        ...(reason ? { reason } : {}),
+      }
+      action.objectedAt = now
+      action.updatedAt = now
+      action.events.push({
+        at: now,
+        type: 'should_have_asked',
+        attester: 'human',
+        actor,
+        detail: targetRung ? `moved down to ${targetRung}` : 'noted (already below approver)',
+      })
+      await this.store.saveAction(action)
+
+      if (targetRung) {
+        await this.demoteEnvelope(
+          envelope,
+          actor,
+          reason || `should have asked on ${action.id}`,
+          now,
+          targetRung,
+          'should_have_asked',
+          action.id,
+        )
+      } else {
+        await this.recordObjection(
+          envelope,
+          actor,
+          reason || `should have asked noted on ${action.id}`,
+          now,
+        )
+      }
+
+      const updatedEnv = (await this.getEnvelope(envelope.id))!
+      return {
+        action,
+        envelope: updatedEnv,
+        alreadyRecorded: false,
+        movedTo: targetRung,
+      }
     })
   }
 
@@ -1065,7 +1631,6 @@ export class TrustEngine {
     const dispatched: string[] = []
     const converted: string[] = []
 
-    // Recover any orphaned in-flight executions from a prior crash first.
     const executing = await this.store.listActions({ status: 'executing' })
     for (const a of executing) {
       await this.recoverIfOrphaned(a)
@@ -1094,7 +1659,7 @@ export class TrustEngine {
         now >= a.eligibleAfter
       ) {
         const res = await this.dispatch(a.id, { mode: 'timer' })
-        if (res.convertedToAskFirst) converted.push(a.id)
+        if (res.convertedToAlwaysAsk) converted.push(a.id)
         else if (!res.alreadyProcessed) dispatched.push(a.id)
       }
     }
@@ -1117,8 +1682,10 @@ export class TrustEngine {
 
       const envelope = await this.store.getEnvelope(action.envelopeId)
 
-      // Golden rule: failures/anomalies from ANY attester (including self_reported) demote immediately.
+      // Golden rule: failures/anomalies from ANY attester (including self_reported) reset familiarity
+      // and demote immediately.
       if (signal.status === 'failed' || signal.status === 'anomaly') {
+        action.objectedAt = now
         if (action.status === 'completed') {
           action.verification = {
             status: 'failed',
@@ -1132,6 +1699,9 @@ export class TrustEngine {
             signal.actor ?? signal.attester,
             signal.detail ?? `reported ${signal.status} (${signal.attester})`,
             now,
+            'always_ask',
+            'verification_failed',
+            action.id,
           )
         }
         return action
@@ -1143,7 +1713,6 @@ export class TrustEngine {
         return action
       }
 
-      // Independent async verifier reporting ok.
       action.verification = {
         status: 'verified',
         attester: signal.attester,
@@ -1182,6 +1751,7 @@ export class TrustEngine {
         action.error = null
       } else {
         action.error = input.detail ?? 'reconciled_failed'
+        action.objectedAt = now
       }
       action.events.push({
         at: now,
@@ -1194,7 +1764,15 @@ export class TrustEngine {
       if (input.outcome === 'failed') {
         const envelope = await this.store.getEnvelope(action.envelopeId)
         if (envelope) {
-          await this.demoteEnvelope(envelope, input.actor, input.detail ?? 'reconciled_failed', now)
+          await this.demoteEnvelope(
+            envelope,
+            input.actor,
+            input.detail ?? 'reconciled_failed',
+            now,
+            'always_ask',
+            'reconciled_failed',
+            action.id,
+          )
         }
       }
       return action
@@ -1243,20 +1821,24 @@ export class TrustEngine {
     actionId: string,
     trigger:
       | { mode: 'approval'; actor: string; expectedDigest?: string }
+      | { mode: 'release'; actor: string; expectedDigest?: string }
       | { mode: 'timer' }
-      | { mode: 'immediate' },
+      | { mode: 'immediate'; approvalSource: 'accept_most' | 'autonomous' },
   ): Promise<DispatchResult> {
     return this.serializeAction(actionId, async () => {
       const action = await this.recoverIfOrphaned(await this.store.getAction(actionId))
       if (!action) throw new Error(`Unknown action: ${actionId}`)
 
-      // Idempotency: never execute twice if already terminal or executing.
       if (TERMINAL_STATUSES.has(action.status) || action.status === 'executing') {
         return { action, alreadyProcessed: true }
       }
 
+      if (trigger.mode === 'release' && action.supervisionRung !== 'wait_then_act') {
+        throw new Error('action_not_queued')
+      }
+
       if (
-        trigger.mode === 'approval' &&
+        (trigger.mode === 'approval' || trigger.mode === 'release') &&
         trigger.expectedDigest !== undefined &&
         action.spec.digest !== trigger.expectedDigest
       ) {
@@ -1265,7 +1847,6 @@ export class TrustEngine {
 
       const now = this.clock.now()
 
-      // 1. Expiry re-check.
       if (action.expiresAt !== undefined && action.expiresAt !== null && now >= action.expiresAt) {
         action.status = 'expired'
         action.eligibleAfter = null
@@ -1276,7 +1857,6 @@ export class TrustEngine {
         return { action }
       }
 
-      // 2. Grant re-check.
       let grant: Grant | undefined
       if (action.spec.caller.grantId) {
         grant = await this.store.getGrant(action.spec.caller.grantId)
@@ -1297,7 +1877,6 @@ export class TrustEngine {
         }
       }
 
-      // 3. Re-evaluate LIVE policy rules against immutable prepared facts.
       const liveRule = matchRule(
         this.rules,
         action.spec.tool,
@@ -1339,7 +1918,6 @@ export class TrustEngine {
         return { action }
       }
 
-      // 4. Re-check live envelope (drift, step-down, ceiling tightening).
       const liveScopeKey = liveRule.scopeKey
         ? (liveRule.scopeKey(action.spec.facts, action.spec.caller) ?? null)
         : null
@@ -1365,27 +1943,31 @@ export class TrustEngine {
       }
 
       if (trigger.mode === 'timer') {
-        // Step-up NEVER loosens an in-flight ask_first action.
         if (action.supervisionRung !== 'wait_then_act') {
           return { action, alreadyProcessed: true }
         }
-        // Step-down, suspension, or policy tightening converts wait_then_act -> ask_first.
-        if (liveEffective === 'ask_first') {
-          action.supervisionRung = 'ask_first'
+        if (liveEffective === 'always_ask') {
+          action.supervisionRung = 'always_ask'
           action.eligibleAfter = null
           action.updatedAt = now
+          action.decisionBasis = {
+            ...(action.decisionBasis ?? { outcome: 'ask', kind: 'ask' }),
+            outcome: 'ask',
+            kind: 'ask',
+            reason: 'always_ask',
+            withdrawnReason: 'live supervision lowered to always_ask before due time',
+          }
           action.events.push({
             at: now,
-            type: 'converted_to_ask_first',
+            type: 'converted_to_always_ask',
             attester: 'system',
-            detail: 'live supervision tightened to ask_first before timer execution',
+            detail: 'live supervision lowered to always_ask before timer execution',
           })
           await this.store.saveAction(action)
-          return { action, convertedToAskFirst: true }
+          return { action, convertedToAlwaysAsk: true }
         }
       }
 
-      // 5. Adapter precondition check right before claim.
       const adapter = this.adapters.get(action.spec.tool)
       if (!adapter) {
         action.status = 'cancelled'
@@ -1415,20 +1997,45 @@ export class TrustEngine {
         }
       }
 
-      // 6. Persist 'executing' BEFORE calling downstream adapter (crash-safe claim).
       if (trigger.mode === 'approval') {
         action.approvedBy = trigger.actor
         action.approvedAt = now
+        action.approvalSource = 'human'
         action.events.push({
           at: now,
           type: 'approved',
           attester: 'human',
           actor: trigger.actor,
         })
+      } else if (trigger.mode === 'release') {
+        action.approvedBy = trigger.actor
+        action.approvedAt = now
+        action.releasedBy = trigger.actor
+        action.releasedAt = now
+        action.approvalSource = 'wait_then_act'
+        action.events.push({
+          at: now,
+          type: 'released_now',
+          attester: 'human',
+          actor: trigger.actor,
+        })
       } else if (trigger.mode === 'timer') {
+        action.approvedAt = now
+        action.approvalSource = 'wait_then_act'
         action.events.push({
           at: now,
           type: 'wait_window_elapsed',
+          attester: 'system',
+        })
+      } else if (trigger.mode === 'immediate') {
+        action.approvedAt = now
+        action.approvalSource = trigger.approvalSource
+        action.events.push({
+          at: now,
+          type:
+            trigger.approvalSource === 'accept_most'
+              ? 'auto_approved_familiar'
+              : 'auto_approved_autonomous',
           attester: 'system',
         })
       }
@@ -1445,12 +2052,32 @@ export class TrustEngine {
         execResult = await adapter.execute(action)
       } catch (err) {
         const endNow = this.clock.now()
-        const isUncertain =
-          typeof err === 'object' && err !== null && (err as { uncertain?: boolean }).uncertain === true
+        const isPreconditionRefused =
+          typeof err === 'object' &&
+          err !== null &&
+          (err as { preconditionRefused?: boolean }).preconditionRefused === true
         const message = err instanceof Error ? err.message : String(err)
+        if (isPreconditionRefused) {
+          action.status = 'cancelled'
+          action.error = message
+          action.updatedAt = endNow
+          action.events.push({
+            at: endNow,
+            type: 'cancelled_precondition_failed',
+            attester: 'system',
+            detail: message,
+          })
+          await this.store.saveAction(action)
+          return { action }
+        }
+        const isUncertain =
+          typeof err === 'object' &&
+          err !== null &&
+          (err as { uncertain?: boolean }).uncertain === true
         action.status = isUncertain ? 'unknown_outcome' : 'failed'
         action.error = message
         action.updatedAt = endNow
+        if (!isUncertain) action.objectedAt = endNow
         action.events.push({
           at: endNow,
           type: isUncertain ? 'execution_uncertain' : 'execution_failed',
@@ -1459,7 +2086,15 @@ export class TrustEngine {
         })
         await this.store.saveAction(action)
         if (!isUncertain && trigger.mode !== 'approval') {
-          await this.demoteEnvelope(envelope, 'system', `execution failed: ${message}`, endNow)
+          await this.demoteEnvelope(
+            envelope,
+            'system',
+            `execution failed: ${message}`,
+            endNow,
+            'always_ask',
+            'execution_failed',
+            action.id,
+          )
         }
         return { action }
       } finally {
@@ -1470,7 +2105,6 @@ export class TrustEngine {
       action.result = execResult
       action.events.push({ at: doneNow, type: 'executed', attester: 'system' })
 
-      // 7. Optional independent verification.
       if (adapter.verify) {
         try {
           const verifyResult = await adapter.verify(action, execResult)
@@ -1482,32 +2116,47 @@ export class TrustEngine {
             detail: verifyResult.detail,
           })
           if (verifyResult.status === 'failed') {
+            const failNow = this.clock.now()
             action.status = 'failed'
             action.error = verifyResult.detail ?? 'verification_failed'
-            action.updatedAt = this.clock.now()
+            action.objectedAt = failNow
+            action.updatedAt = failNow
             await this.store.saveAction(action)
             await this.demoteEnvelope(
               envelope,
               'verifier',
               verifyResult.detail ?? 'verification_failed',
-              this.clock.now(),
+              failNow,
+              'always_ask',
+              'verification_failed',
+              action.id,
             )
             return { action }
           }
         } catch (err) {
+          const failNow = this.clock.now()
           const message = err instanceof Error ? err.message : String(err)
           action.status = 'failed'
           action.error = `verification_error: ${message}`
           action.verification = { status: 'failed', detail: message }
-          action.updatedAt = this.clock.now()
+          action.objectedAt = failNow
+          action.updatedAt = failNow
           action.events.push({
-            at: this.clock.now(),
+            at: failNow,
             type: 'verification_failed',
             attester: 'verifier',
             detail: message,
           })
           await this.store.saveAction(action)
-          await this.demoteEnvelope(envelope, 'verifier', `verification error: ${message}`, this.clock.now())
+          await this.demoteEnvelope(
+            envelope,
+            'verifier',
+            `verification error: ${message}`,
+            failNow,
+            'always_ask',
+            'verification_failed',
+            action.id,
+          )
           return { action }
         }
       }
@@ -1517,7 +2166,6 @@ export class TrustEngine {
       action.updatedAt = this.clock.now()
       await this.store.saveAction(action)
 
-      // 8. Feed verified / approved outcome into Progressive Trust state.
       const freshEnv = await this.store.getEnvelope(envelope.id)
       if (freshEnv) {
         await this.recordQualifyingSuccess(freshEnv, liveRule, action, this.clock.now(), grant)
@@ -1534,13 +2182,11 @@ export class TrustEngine {
     grant?: Grant,
   ): Promise<void> {
     if (envelope.state === 'blocked') return
-    // Check verification requirement.
     const verified = action.verification?.status === 'verified'
     if (rule.verifyRequired && !verified) return
 
-    // If suspended from version drift: 1 clean human-approved run unlocks restore candidate.
     if (envelope.state === 'suspended') {
-      if (action.approvedBy && envelope.suspendedFromRung) {
+      if (action.approvalSource === 'human' && envelope.suspendedFromRung) {
         envelope.restoreCandidate = {
           targetRung: envelope.suspendedFromRung,
           newVersion: action.spec.caller.agentVersion,
@@ -1558,14 +2204,12 @@ export class TrustEngine {
       return
     }
 
-    // Only actions that match the envelope's current rung (e.g., approved ask_first, unvetoed wait_then_act,
-    // or verified act_and_report) count toward promotion to the next rung.
+    const expectedSource = EARNED_BY[envelope.currentRung]
+    if (!expectedSource || action.approvalSource !== expectedSource) return
+
     const next = nextRungOnLadder(rule, envelope.currentRung, grant?.ceilingRung)
     if (!next) return
 
-    if (envelope.currentRung === 'ask_first' && !action.approvedBy) return
-
-    // Distinct-incident deduplication.
     if (envelope.qualifyingKeys.includes(action.spec.dedupKey)) return
 
     envelope.qualifyingKeys.push(action.spec.dedupKey)
@@ -1575,27 +2219,24 @@ export class TrustEngine {
       envelope.qualifiedVersion = action.spec.caller.agentVersion
     }
 
-    const threshold = rule.promoteAfter ?? this.defaultPromoteAfter
-    if (envelope.cleanStreak >= threshold && !envelope.promotionCandidate) {
-      envelope.promotionCandidate = {
-        nextRung: next,
-        qualifyingCount: envelope.cleanStreak,
-        actionIds: [...envelope.qualifyingActionIds],
-        createdAt: now,
-      }
+    const suggestion = this.computeLiveSuggestion(envelope, rule, grant, now)
+    if (suggestion && !envelope.promotionCandidate) {
+      envelope.promotionCandidate = suggestion
       envelope.events.push({
         at: now,
         type: 'promotion_ready',
         fromRung: envelope.currentRung,
-        toRung: next,
-        detail: `${envelope.cleanStreak} distinct verified actions`,
+        toRung: suggestion.nextRung,
+        detail: `${envelope.cleanStreak} qualifying completed actions`,
       })
       await this.notify({
         type: 'promotion_ready',
         tenant: envelope.tenant,
         envelopeId: envelope.id,
-        summary: `${envelope.actor} ready to graduate ${envelope.ruleId}: ${envelope.currentRung} -> ${next}`,
+        summary: `${envelope.actor} ready to move up on ${envelope.ruleId}: ${envelope.currentRung} -> ${suggestion.nextRung}`,
       })
+    } else if (suggestion) {
+      envelope.promotionCandidate = suggestion
     }
 
     envelope.updatedAt = now

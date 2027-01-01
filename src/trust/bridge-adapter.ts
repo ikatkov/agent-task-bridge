@@ -1,6 +1,7 @@
 import type {
   Action,
   ActionAdapter,
+  ApprovalSource,
   CapabilityRule,
   PreparedAction,
   Rung,
@@ -9,7 +10,6 @@ import type {
 
 export type BridgeEnrollment = 'invite' | 'mint' | 'register'
 export type BridgeScope = 'send' | 'receive' | 'exchange'
-export type BridgeTargetZone = 'local_swarm' | 'external'
 
 export interface BridgeAgentRecord {
   id: string
@@ -19,9 +19,8 @@ export interface BridgeAgentRecord {
   enrollment: BridgeEnrollment
   state: 'pending' | 'active' | 'revoked'
   expiresAt?: number | null
-  trustMode?: Rung
-  ceilingRung?: Rung | 'forbid'
-  allowLocalIngress?: boolean
+  trustLevel?: Rung
+  trustWindowSeconds?: number
 }
 
 export interface BridgeTaskRecord {
@@ -39,6 +38,7 @@ export interface BridgeTaskRecord {
   status: 'pending' | 'claimed' | 'done' | 'failed' | 'cancelled'
   result?: unknown
   trustActionId?: string | null
+  trustApprovedBy?: ApprovalSource | null
 }
 
 export interface BridgeBackend {
@@ -54,10 +54,14 @@ export interface BridgeBackend {
     notBefore?: number | null
     maxAttempts?: number
     trustActionId: string
+    trustApprovedBy?: ApprovalSource | null
   }): Promise<BridgeTaskRecord> | BridgeTaskRecord
   getTaskById?(id: string): Promise<BridgeTaskRecord | undefined> | BridgeTaskRecord | undefined
 }
 
+// Universal 1-to-1 peer reachability: all active agents are equal peers.
+// Scope governs direction; Progressive Trust governs supervision per agent,
+// with Accept most learning familiarity per exact (recipient, kind) pair.
 export function isBridgeAgentReachable(
   sender: BridgeAgentRecord,
   recipient: BridgeAgentRecord,
@@ -69,12 +73,7 @@ export function isBridgeAgentReachable(
   if (sender.scope === 'receive' || recipient.scope === 'send') return false
   if (sender.id === recipient.id) return false
   if (sender.scope === 'send') return recipient.id === sender.targetAgentId
-  if (sender.scope === 'exchange') {
-    if (sender.enrollment === 'register') return true
-    if (recipient.enrollment !== 'register') return true
-    return Boolean(sender.allowLocalIngress)
-  }
-  return false
+  return sender.scope === 'exchange'
 }
 
 export class InMemoryBridgeBackend implements BridgeBackend {
@@ -111,6 +110,7 @@ export class InMemoryBridgeBackend implements BridgeBackend {
     notBefore?: number | null
     maxAttempts?: number
     trustActionId: string
+    trustApprovedBy?: ApprovalSource | null
   }): BridgeTaskRecord {
     const existing = this.byActionId.get(input.trustActionId)
     if (existing) return { ...existing }
@@ -129,6 +129,7 @@ export class InMemoryBridgeBackend implements BridgeBackend {
       maxAttempts: input.maxAttempts ?? 3,
       status: 'pending',
       trustActionId: input.trustActionId,
+      trustApprovedBy: input.trustApprovedBy ?? null,
     }
     this.tasks.set(task.id, task)
     this.byActionId.set(input.trustActionId, task)
@@ -148,7 +149,7 @@ export function createBridgeAdapter(
   const deferredVerification = options?.deferredVerification ?? true
   return {
     tool: 'bridge.post_task',
-    description: 'Post a task message from one agent to a reachable recipient on Agent Task Bridge.',
+    description: 'Post a 1-to-1 task message from one agent to a reachable peer on Agent Task Bridge.',
     inputSchema: {
       type: 'object',
       required: ['to', 'kind'],
@@ -210,28 +211,23 @@ export function createBridgeAdapter(
         }
       }
 
-      const targetZone: BridgeTargetZone = recipient.enrollment === 'register' ? 'local_swarm' : 'external'
       const reachable = isBridgeAgentReachable(sender, recipient, ctx.now)
       const payloadJson = JSON.stringify(payload)
+      const patternKey = `${recipient.name}:${kind}`
 
       return {
         facts: {
           senderId: sender.id,
           senderName: sender.name,
-          senderEnrollment: sender.enrollment,
           senderScope: sender.scope,
-          senderTrustMode: sender.trustMode ?? (sender.enrollment === 'register' ? 'auto' : 'ask_first'),
-          senderCeilingRung: sender.ceilingRung ?? (sender.enrollment === 'register' ? 'auto' : 'ask_first'),
-          allowLocalIngress: Boolean(sender.allowLocalIngress),
+          senderTrustLevel: sender.trustLevel ?? 'always_ask',
           recipientId: recipient.id,
           recipientName: recipient.name,
-          recipientEnrollment: recipient.enrollment,
-          targetZone,
           reachable,
           kind,
           payloadBytes: payloadJson.length,
         },
-        summary: `${sender.name} -> ${recipient.name} [${kind}]${targetZone === 'local_swarm' ? ' (local swarm)' : ''}`,
+        summary: `${sender.name} -> ${recipient.name} [${kind}]`,
         payload: {
           to: recipient.name,
           recipientId: recipient.id,
@@ -247,6 +243,8 @@ export function createBridgeAdapter(
           recipientId: recipient.id,
           recipientName: recipient.name,
         },
+        patternKey,
+        patternFields: { recipient: recipient.name, kind },
         proposalKey: key ? `${sender.id}:${key}` : undefined,
         idempotencyKey: key ? `bridge:${sender.id}:${key}` : undefined,
         dedupKey: key ? `bridge:${sender.id}:${key}` : undefined,
@@ -286,6 +284,7 @@ export function createBridgeAdapter(
         notBefore: payload.not_before ?? null,
         maxAttempts: payload.max_attempts ?? 3,
         trustActionId: action.id,
+        trustApprovedBy: action.approvalSource ?? null,
       })
       return { task }
     },
@@ -324,62 +323,42 @@ export function createBridgeAdapter(
 
 export function bridgeRules(options?: {
   promoteAfter?: number
+  acceptMostPromoteAfter?: number
+  acceptMostMinSpanMs?: number
+  familiarityThreshold?: number
   waitWindowMs?: number
   expiresAfterMs?: number
   verifyRequired?: boolean
 }): CapabilityRule[] {
   const promoteAfter = options?.promoteAfter ?? 3
-  const waitWindowMs = options?.waitWindowMs ?? 15 * 60_000
+  const acceptMostPromoteAfter = options?.acceptMostPromoteAfter ?? 10
+  const acceptMostMinSpanMs = options?.acceptMostMinSpanMs ?? 24 * 60 * 60_000
+  const familiarityThreshold = options?.familiarityThreshold ?? 3
+  const waitWindowMs = options?.waitWindowMs ?? 300_000
   const expiresAfterMs = options?.expiresAfterMs ?? 72 * 60 * 60_000
   const verifyRequired = options?.verifyRequired ?? true
-  const scopeByZoneAndKind = (facts: Record<string, unknown>) =>
-    `${String(facts.targetZone ?? 'external')}:${String(facts.kind ?? 'unknown')}`
 
   return [
     {
       id: 'bridge.forbid-unreachable',
       tool: 'bridge.post_task',
-      description: 'Block tasks to unreachable recipients (including external -> local without allow_local_ingress)',
+      description: 'Block tasks to unreachable recipients under scope rules',
       effect: 'forbid',
       match: (facts) => facts.reachable !== true,
     },
     {
-      id: 'bridge.trusted-direct',
+      id: 'bridge.send',
       tool: 'bridge.post_task',
-      description: 'Trusted agents configured for direct auto delivery',
-      effect: 'permit',
-      match: (facts) => facts.senderTrustMode === 'auto' && facts.senderCeilingRung === 'auto',
-      scopeKey: scopeByZoneAndKind,
-      startRung: 'auto',
-      ceilingRung: 'auto',
-      verifyRequired: false,
-    },
-    {
-      id: 'bridge.external-to-local',
-      tool: 'bridge.post_task',
-      description: 'External agent messaging local trusted swarm (scoped per kind, capped by agent grant ceiling)',
-      effect: 'permit',
-      match: (facts) => facts.senderEnrollment !== 'register' && facts.targetZone === 'local_swarm',
-      scopeKey: scopeByZoneAndKind,
-      startRung: 'ask_first',
-      ceilingRung: 'act_and_report',
-      ladder: ['ask_first', 'wait_then_act', 'act_and_report'],
-      promoteAfter,
-      waitWindowMs,
-      expiresAfterMs,
-      verifyRequired,
-    },
-    {
-      id: 'bridge.supervised-outbound',
-      tool: 'bridge.post_task',
-      description: 'Supervised agent outbound tasks (scoped per target zone and kind)',
+      description: '1-to-1 messaging with 4-step progressive trust and per-(recipient, kind) learned familiarity',
       effect: 'permit',
       match: () => true,
-      scopeKey: scopeByZoneAndKind,
-      startRung: 'ask_first',
-      ceilingRung: 'act_and_report',
-      ladder: ['ask_first', 'wait_then_act', 'act_and_report'],
+      startRung: 'always_ask',
+      ceilingRung: 'autonomous',
+      ladder: ['always_ask', 'wait_then_act', 'accept_most', 'autonomous'],
       promoteAfter,
+      acceptMostPromoteAfter,
+      acceptMostMinSpanMs,
+      familiarityThreshold,
       waitWindowMs,
       expiresAfterMs,
       verifyRequired,

@@ -314,15 +314,12 @@ def test_core_lifecycle_and_security():
             st, _, act = h.api_post("/pair/status", {}, token=instinct_token)
             assert st == 200 and act["state"] == "active"
 
-            # 4. External reachability isolation (Mythos #4):
-            # Local session sees Muse + Instinct; Muse sees Instinct but NOT local session!
+            # 4. Universal peer reachability: all active exchange agents are equal peers;
+            #    scope governs direction (self is never returned).
             local_dir, err = h.mcp_call(local_token, "find_agents")
             assert not err and {a["name"] for a in local_dir["agents"]} == {"muse", instinct_name}, local_dir
             muse_dir, err = h.mcp_call(muse_token, "find_agents")
-            assert not err and {a["name"] for a in muse_dir["agents"]} == {instinct_name}, muse_dir
-            # Muse cannot post_task to local session directly!
-            post_err, is_err = h.mcp_call(muse_token, "post_task", to="codex-work-1", kind="inject")
-            assert is_err and post_err["code"] == "recipient_unavailable", post_err
+            assert not err and {a["name"] for a in muse_dir["agents"]} == {"codex-work-1", instinct_name}, muse_dir
 
             # 5. Send-only & Receive-only scope enforcement.
             recv_inv = h.invite("receive")

@@ -1,7 +1,7 @@
-// Agent Task Bridge v2.1 — Cloudflare Access-protected Human Operator UI Worker.
+// Agent Task Bridge v2.3 — Cloudflare Access-protected Human Operator UI Worker.
 // Protected at the Cloudflare edge by Cloudflare Access (Google IdP, AllowMe policy)
 // and verified in-Worker via ctx.access.getIdentity() against env.UI_OWNER.
-// Never trusts raw Cf-Access-* request headers. Shares D1 directly with the API Worker.
+// Never trusts raw Cf-Access-* request headers. Shares D1 and TrustGate DO with the API Worker.
 
 import html from "./index.html.txt";
 import css from "./style.css.txt";
@@ -17,7 +17,9 @@ import {
   isValidId,
   isValidScope,
   isValidTaskId,
-  normalizeTrustPolicy,
+  isValidTrustLevel,
+  isValidTrustWindow,
+  normalizeTrustSettings,
   readBoundedJson,
 } from "../src/validation.js";
 import {
@@ -80,7 +82,6 @@ export default {
     const url = new URL(request.url);
     const { pathname, origin, searchParams } = url;
 
-    // Defense-in-depth: trust ONLY the runtime-verified Cloudflare Access identity.
     const owner = (env.UI_OWNER || "").trim().toLowerCase();
     let email = null;
     try {
@@ -111,7 +112,13 @@ export default {
             const base = requirePublicBase(env);
             if (!base) return reject(500, "bridge_base_unconfigured");
             const state = await listAdminState(env.DB);
-            let reviewCounts = { held: 0, promotions_ready: 0 };
+            let reviewCounts = {
+              held: 0,
+              needs_approval: 0,
+              queued: 0,
+              promotions_ready: 0,
+              suggestions_by_agent: {},
+            };
             if (trustGate) {
               try {
                 reviewCounts = await trustGate.getReviewSummary();
@@ -134,7 +141,7 @@ export default {
             const [reviewState, agentsRes] = await Promise.all([
               trustGate.listReviewState(),
               env.DB.prepare(
-                "SELECT id, name, state, scope, enrollment, trust_mode, ceiling_rung, allow_local_ingress FROM agents"
+                "SELECT id, name, state, scope, enrollment, trust_level, trust_window_seconds, trust_revision FROM agents"
               ).all(),
             ]);
             const byId = new Map((agentsRes.results || []).map((a) => [a.id, a]));
@@ -145,7 +152,7 @@ export default {
                 agent_name: ag?.name ?? e.actor.slice(0, 8),
                 agent_state: ag?.state ?? "unknown",
                 agent_enrollment: ag?.enrollment ?? null,
-                agent_ceiling_rung: ag?.ceiling_rung ?? null,
+                window_seconds: ag?.trust_window_seconds ?? 300,
               };
             });
             return json({
@@ -154,6 +161,22 @@ export default {
               envelopes,
             });
           }
+          case "/api/trust": {
+            if (!trustGate) return reject(503, "trust_gate_unavailable");
+            const agentId = searchParams.get("agent_id") || "";
+            if (!isValidId(agentId)) return reject(400, "invalid_agent_id");
+            const view = await trustGate.getAgentTrustView(agentId);
+            if (!view) return reject(404, "agent_not_found");
+            return json(view);
+          }
+          case "/api/action-explanation": {
+            if (!trustGate) return reject(503, "trust_gate_unavailable");
+            const id = searchParams.get("id") || "";
+            if (!isValidActionId(id)) return reject(400, "invalid_action_id");
+            const explanation = await trustGate.getActionExplanation(id);
+            if (!explanation) return reject(404, "action_not_found");
+            return json(explanation);
+          }
           case "/api/messages": {
             const limitParam = searchParams.get("limit");
             const limit = limitParam ? Number(limitParam) : 80;
@@ -161,6 +184,23 @@ export default {
               return reject(400, "invalid_limit");
             }
             const tasks = await listAdminMessages(env.DB, { limit });
+            if (trustGate) {
+              const actionIds = tasks
+                .map((t) => t.trust_action_id)
+                .filter((id) => typeof id === "string" && isValidActionId(id));
+              if (actionIds.length > 0) {
+                try {
+                  const flags = await trustGate.getActionFlags(actionIds);
+                  for (const t of tasks) {
+                    if (t.trust_action_id && flags[t.trust_action_id]) {
+                      t.trust = flags[t.trust_action_id];
+                    }
+                  }
+                } catch {
+                  // Non-fatal: still render messages even if TrustGate enrichment fails.
+                }
+              }
+            }
             return json({ tasks });
           }
           case "/api/task": {
@@ -217,27 +257,25 @@ export default {
           const {
             scope,
             target_agent_id = null,
-            trust_mode,
-            ceiling_rung,
-            allow_local_ingress,
+            trust_level,
+            trust_window_seconds,
           } = body;
           const allowed = Object.keys(body).every((k) =>
-            ["scope", "target_agent_id", "trust_mode", "ceiling_rung", "allow_local_ingress"].includes(k)
+            ["scope", "target_agent_id", "trust_level", "trust_window_seconds"].includes(k)
           );
           if (!allowed || !isValidScope(scope)) return reject(400, "invalid_request");
           if (scope === "send" ? !isValidId(target_agent_id) : target_agent_id !== null) {
             return reject(400, "invalid_request");
           }
-          const trust = normalizeTrustPolicy({ trust_mode, ceiling_rung, allow_local_ingress });
+          const trust = normalizeTrustSettings({ trust_level, trust_window_seconds });
           if (!trust) return reject(400, "invalid_trust_policy");
           const created = await createInvite(
             env.DB,
             {
               scope,
               targetAgentId: target_agent_id,
-              trustMode: trust.trustMode,
-              ceilingRung: trust.ceilingRung,
-              allowLocalIngress: trust.allowLocalIngress,
+              trustLevel: trust.trustLevel,
+              trustWindowSeconds: trust.trustWindowSeconds,
             },
             actor
           );
@@ -247,9 +285,8 @@ export default {
               id: created.id,
               scope: created.scope,
               target_agent_id: created.target_agent_id,
-              trust_mode: created.trust_mode,
-              ceiling_rung: created.ceiling_rung,
-              allow_local_ingress: created.allow_local_ingress,
+              trust_level: created.trust_level,
+              trust_window_seconds: created.trust_window_seconds,
               expires_at: created.expires_at,
               link: `${base}/p/${created.id}#${created.secret}`,
             },
@@ -264,9 +301,8 @@ export default {
             scope,
             target_agent_id = null,
             ttl_days = null,
-            trust_mode,
-            ceiling_rung,
-            allow_local_ingress,
+            trust_level,
+            trust_window_seconds,
           } = body;
           const allowed = Object.keys(body).every((k) =>
             [
@@ -275,9 +311,8 @@ export default {
               "scope",
               "target_agent_id",
               "ttl_days",
-              "trust_mode",
-              "ceiling_rung",
-              "allow_local_ingress",
+              "trust_level",
+              "trust_window_seconds",
             ].includes(k)
           );
           if (
@@ -291,7 +326,7 @@ export default {
           if (scope === "send" ? !isValidId(target_agent_id) : target_agent_id !== null) {
             return reject(400, "invalid_request");
           }
-          const trust = normalizeTrustPolicy({ trust_mode, ceiling_rung, allow_local_ingress });
+          const trust = normalizeTrustSettings({ trust_level, trust_window_seconds });
           if (!trust) return reject(400, "invalid_trust_policy");
           let ttlSeconds = null;
           if (ttl_days !== null && ttl_days !== "") {
@@ -308,9 +343,8 @@ export default {
               scope,
               targetAgentId: target_agent_id,
               ttlSeconds,
-              trustMode: trust.trustMode,
-              ceilingRung: trust.ceilingRung,
-              allowLocalIngress: trust.allowLocalIngress,
+              trustLevel: trust.trustLevel,
+              trustWindowSeconds: trust.trustWindowSeconds,
             },
             actor
           );
@@ -322,9 +356,8 @@ export default {
               description: created.description,
               scope: created.scope,
               target_agent_id: created.target_agent_id,
-              trust_mode: created.trust_mode,
-              ceiling_rung: created.ceiling_rung,
-              allow_local_ingress: created.allow_local_ingress,
+              trust_level: created.trust_level,
+              trust_window_seconds: created.trust_window_seconds,
               expires_at: created.expires_at,
               mcp_url: base + "/mcp",
               token: created.token,
@@ -405,39 +438,35 @@ export default {
             id,
             scope,
             target_agent_id = null,
-            trust_mode,
-            ceiling_rung,
-            allow_local_ingress,
+            trust_level,
+            trust_window_seconds,
           } = body;
           const allowed = Object.keys(body).every((k) =>
-            ["id", "scope", "target_agent_id", "trust_mode", "ceiling_rung", "allow_local_ingress"].includes(k)
+            ["id", "scope", "target_agent_id", "trust_level", "trust_window_seconds"].includes(k)
           );
           if (!allowed || !isValidId(id) || !isValidScope(scope)) return reject(400, "invalid_request");
           if (scope === "send" ? !isValidId(target_agent_id) || target_agent_id === id : target_agent_id !== null) {
             return reject(400, "invalid_request");
           }
-          let trustMode = null;
-          let ceilingRung = null;
-          let allowLocal = null;
-          if (trust_mode !== undefined || ceiling_rung !== undefined || allow_local_ingress !== undefined) {
+          let trustLevel = null;
+          let trustWindowSeconds = null;
+          if (trust_level !== undefined || trust_window_seconds !== undefined) {
             const existing = await env.DB.prepare(
-              "SELECT trust_mode, ceiling_rung, allow_local_ingress FROM agents WHERE id = ?1"
+              "SELECT trust_level, trust_window_seconds FROM agents WHERE id = ?1"
             )
               .bind(id)
               .first();
             if (!existing) return reject(409, "scope_update_failed");
-            const trust = normalizeTrustPolicy(
-              { trust_mode, ceiling_rung, allow_local_ingress },
+            const trust = normalizeTrustSettings(
+              { trust_level, trust_window_seconds },
               {
-                trust_mode: existing.trust_mode,
-                ceiling_rung: existing.ceiling_rung,
-                allow_local_ingress: Boolean(existing.allow_local_ingress),
+                trust_level: existing.trust_level,
+                trust_window_seconds: existing.trust_window_seconds,
               }
             );
             if (!trust) return reject(400, "invalid_trust_policy");
-            trustMode = trust.trustMode;
-            ceilingRung = trust.ceilingRung;
-            allowLocal = trust.allowLocalIngress;
+            trustLevel = trust.trustLevel;
+            trustWindowSeconds = trust.trustWindowSeconds;
           }
           const updated = await updateAgentScope(
             env.DB,
@@ -445,9 +474,8 @@ export default {
             {
               scope,
               targetAgentId: target_agent_id,
-              trustMode,
-              ceilingRung,
-              allowLocalIngress: allowLocal,
+              trustLevel,
+              trustWindowSeconds,
             },
             actor
           );
@@ -456,10 +484,78 @@ export default {
             try {
               await trustGate.onAgentPolicyChanged(id, email);
             } catch {
-              // Best-effort in-flight tightening; TrustGate also re-checks live grant on dispatch.
+              // Best-effort sync; TrustGate re-checks live grant on dispatch.
             }
           }
           return json({ agent: updated }, 200);
+        }
+
+        case "/api/trust/set-level": {
+          if (!trustGate) return reject(503, "trust_gate_unavailable");
+          const {
+            agent_id,
+            trust_level,
+            trust_window_seconds,
+            expected_revision,
+            source = "settings_review",
+            reason = null,
+            related_action_id = null,
+          } = body;
+          const allowed = Object.keys(body).every((k) =>
+            [
+              "agent_id",
+              "trust_level",
+              "trust_window_seconds",
+              "expected_revision",
+              "source",
+              "reason",
+              "related_action_id",
+            ].includes(k)
+          );
+          if (!allowed || !isValidId(agent_id) || !isValidTrustLevel(trust_level)) {
+            return reject(400, "invalid_request");
+          }
+          if (trust_window_seconds !== undefined && !isValidTrustWindow(trust_window_seconds)) {
+            return reject(400, "invalid_trust_window");
+          }
+          if (
+            expected_revision !== undefined &&
+            (!Number.isInteger(expected_revision) || expected_revision < 0)
+          ) {
+            return reject(400, "invalid_request");
+          }
+          if (
+            typeof source !== "string" ||
+            !["settings_review", "action_review", "suggestion", "agent_row"].includes(source)
+          ) {
+            return reject(400, "invalid_request");
+          }
+          if (reason !== null && (typeof reason !== "string" || reason.length > 500)) {
+            return reject(400, "invalid_request");
+          }
+          if (related_action_id !== null && !isValidActionId(related_action_id)) {
+            return reject(400, "invalid_request");
+          }
+          try {
+            const view = await trustGate.setAgentTrustLevel(
+              agent_id,
+              {
+                trustLevel: trust_level,
+                trustWindowSeconds: trust_window_seconds,
+                expectedRevision: expected_revision,
+                source,
+                reason: reason ? reason.trim() || undefined : undefined,
+                relatedActionId: related_action_id || undefined,
+              },
+              email
+            );
+            return json(view, 200);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : "";
+            if (msg.includes("revision_conflict")) return reject(409, "revision_conflict");
+            if (msg.includes("agent_not_found")) return reject(404, "agent_not_found");
+            return reject(409, "set_level_failed");
+          }
         }
 
         case "/api/review/approve": {
@@ -480,6 +576,24 @@ export default {
           }
         }
 
+        case "/api/review/release": {
+          if (!trustGate) return reject(503, "trust_gate_unavailable");
+          const { id, expected_digest } = body;
+          const allowed = Object.keys(body).every((k) => k === "id" || k === "expected_digest");
+          if (!allowed || !isValidActionId(id) || !isValidDigest(expected_digest)) {
+            return reject(400, "invalid_request");
+          }
+          try {
+            const res = await trustGate.releaseAction(id, email, expected_digest);
+            return json(res, 200);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : "";
+            if (msg.includes("digest_mismatch")) return reject(409, "digest_mismatch");
+            if (msg.includes("Unknown action")) return reject(404, "action_not_found");
+            return reject(409, "release_failed");
+          }
+        }
+
         case "/api/review/reject": {
           if (!trustGate) return reject(503, "trust_gate_unavailable");
           const { id, reason = "rejected" } = body;
@@ -495,18 +609,49 @@ export default {
           }
         }
 
+        case "/api/review/stop":
         case "/api/review/veto": {
           if (!trustGate) return reject(503, "trust_gate_unavailable");
-          const { id, reason = "vetoed" } = body;
+          const { id, reason = "stopped" } = body;
           const allowed = Object.keys(body).every((k) => k === "id" || k === "reason");
           if (!allowed || !isValidActionId(id) || typeof reason !== "string" || reason.length > 200) {
             return reject(400, "invalid_request");
           }
           try {
-            const res = await trustGate.vetoAction(id, email, reason.trim() || "vetoed");
+            const res = await trustGate.stopAction(id, email, reason.trim() || "stopped");
             return json(res, 200);
-          } catch {
-            return reject(409, "veto_failed");
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : "";
+            if (msg.includes("too_late")) return reject(409, "too_late");
+            return reject(409, "stop_failed");
+          }
+        }
+
+        case "/api/review/should-have-asked": {
+          if (!trustGate) return reject(503, "trust_gate_unavailable");
+          const { id, reason = null } = body;
+          const allowed = Object.keys(body).every((k) => k === "id" || k === "reason");
+          if (
+            !allowed ||
+            !isValidActionId(id) ||
+            (reason !== null && (typeof reason !== "string" || reason.length > 200))
+          ) {
+            return reject(400, "invalid_request");
+          }
+          try {
+            const res = await trustGate.shouldHaveAsked(
+              id,
+              email,
+              reason ? reason.trim() || undefined : undefined
+            );
+            return json(res, 200);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : "";
+            if (msg.includes("cannot_say_should_have_asked")) {
+              return reject(422, "cannot_say_should_have_asked");
+            }
+            if (msg.includes("Unknown action")) return reject(404, "action_not_found");
+            return reject(409, "should_have_asked_failed");
           }
         }
 

@@ -48,14 +48,6 @@ const CLAIM_TOOLS = new Set(["claim_task", "complete_task"]);
 const SEND_TOOLS = new Set(["post_task", "find_agents", "cancel_task"]);
 const TASK_STATUSES = new Set(["review", "rejected", "pending", "claimed", "done", "failed", "cancelled"]);
 
-function isSupervisedSender(caller) {
-  return (
-    (caller.trust_mode && caller.trust_mode !== "auto") ||
-    (caller.ceiling_rung && caller.ceiling_rung !== "auto") ||
-    Boolean(caller.allow_local_ingress && caller.enrollment !== "register")
-  );
-}
-
 function getTrustGate(ctx) {
   return ctx?.exports?.TrustGate ? ctx.exports.TrustGate.getByName("bridge") : null;
 }
@@ -85,6 +77,7 @@ function formatTrustActionAsTask(action, { includePayload = false, includeResult
     kind: facts.kind || payloadSpec.kind || "",
     status: mapTrustStatus(action.status),
     supervision_rung: action.supervisionRung,
+    decision_basis: action.decisionBasis ?? null,
     eligible_after: isoMs(action.eligibleAfter),
     attempts: 0,
     max_attempts: payloadSpec.max_attempts ?? 3,
@@ -266,7 +259,7 @@ async function runTool(db, caller, toolName, args, config, ipKey, trustGate) {
         attemptsCap = max_attempts;
       }
 
-      if (trustGate && isSupervisedSender(caller)) {
+      if (trustGate) {
         const res = await trustGate.proposeTask(caller.id, {
           to,
           kind,
@@ -446,7 +439,6 @@ async function runTool(db, caller, toolName, args, config, ipKey, trustGate) {
       if (
         trustGate &&
         caller.scope !== "receive" &&
-        isSupervisedSender(caller) &&
         (status === null || status === "review" || status === "rejected" || status === "cancelled")
       ) {
         const actions = await trustGate.listActionsForSender(caller.id, boundedLimit);
