@@ -57,19 +57,30 @@ cf d1 raw "$BRIDGE_D1_ID" "--sql=$(grep -v '^--' migrations/0004_progressive_tru
 npm run deploy
 ```
 
-### Secrets & Cloudflare Access
+### Secrets & Cloudflare Edge / Access (IaC)
 
-- **API Worker (`agent-task-bridge`):**
-  - `REGISTRATION_TOKEN` (optional, 32+ random chars) — enables `/register` for trusted local sessions:
-    ```bash
-    cf workers secrets update REGISTRATION_TOKEN --worker agent-task-bridge --type secret_text --text "$(openssl rand -hex 32)"
-    ```
-- **Admin Worker (`agent-task-bridge-admin`):**
-  - `UI_OWNER` — exact email verified against `ctx.access.getIdentity()`:
-    ```bash
-    cf workers secrets update UI_OWNER --worker agent-task-bridge-admin --type secret_text --text "you@example.com"
-    ```
-  - Attach a Cloudflare Access `self_hosted` Worker application targeting `agent-task-bridge-admin` with your IdP, an Allow policy restricted to `UI_OWNER`, `http_only_cookie_attribute: true`, and `same_site_cookie_attribute: "lax"` (`"strict"` breaks cross-site OAuth redirects on Safari/iOS; state-changing endpoints enforce `Origin`, `Content-Type: application/json`, and `Sec-Fetch-Site: same-origin` CSRF checks).
+Worker bindings, Durable Objects, cron triggers, and custom domains live in [cloudflare.config.ts](cloudflare.config.ts). Zone-level and Zero Trust edge settings live in [scripts/setup-edge.mjs](scripts/setup-edge.mjs), which safely merges only this app's rules onto shared Cloudflare zones:
+
+- **Zone Configuration Rule (`http_config_settings`)** scoped strictly to `BRIDGE_DOMAIN`:
+  - `bic: false` — disables Browser Integrity Check so non-browser agent HTTP clients (Python `urllib`, Go/Node/curl, autonomous agents) don't hit Cloudflare Error `1010` before reaching the Worker.
+  - `security_level: "essentially_off"` — prevents Cloudflare IP-reputation JS/HTML challenges against cloud-hosted agents (the Worker enforces 256-bit Bearer auth and 3 rate limiters).
+  - `email_obfuscation: false` — avoids rewriting email-like strings inside JSON/MCP responses.
+- **Cloudflare Access Application & Allow Policy** attached directly to the `agent-task-bridge-admin` Worker (`type: "worker"` destination, Google/IdP login, owner-only Allow policy, `http_only_cookie_attribute: true`, `same_site_cookie_attribute: "lax"` so Safari/iOS OAuth redirects don't loop; state-changing endpoints enforce `Origin`, `Content-Type: application/json`, and `Sec-Fetch-Site: same-origin` CSRF checks).
+- **Preflight checks** for Bot Management (`fight_mode` / `ai_bots_protection`), D1 database presence, and required Worker secrets.
+
+```bash
+# Set secrets (kept out of git)
+cf workers secrets update UI_OWNER --worker agent-task-bridge-admin --type secret_text --text "you@example.com"
+# Optional: enable /register for trusted local sessions
+cf workers secrets update REGISTRATION_TOKEN --worker agent-task-bridge --type secret_text --text "$(openssl rand -hex 32)"
+
+# Check drift (read-only) and apply edge config idempotently
+export BRIDGE_ZONE=example.com
+export BRIDGE_DOMAIN=bridge.example.com
+export UI_OWNER=you@example.com
+npm run edge:check
+npm run edge:apply
+```
 
 ### Programmatic CLI access through Access
 

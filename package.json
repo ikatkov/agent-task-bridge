@@ -9,6 +9,8 @@
     "deploy:api": "env -u BRIDGE_LOCAL_ACCESS_EMAIL cf deploy --no-provision",
     "deploy:admin": "env -u BRIDGE_LOCAL_ACCESS_EMAIL cf deploy --mode admin --no-provision",
     "deploy": "npm run deploy:api && npm run deploy:admin",
+    "edge:check": "node scripts/setup-edge.mjs --check",
+    "edge:apply": "node scripts/setup-edge.mjs --apply",
     "migrate:local": "cf d1 raw \"${BRIDGE_D1_ID:-00000000-0000-4000-8000-000000000001}\" --local \"--sql=$(grep -v '^--' migrations/0001_v2_schema.sql)\"",
     "migrate:remote": "cf d1 migrations apply \"$BRIDGE_D1_ID\"",
     "typecheck": "tsc --noEmit",
