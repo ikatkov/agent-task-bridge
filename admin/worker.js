@@ -188,6 +188,7 @@ export default {
               return reject(400, "invalid_limit");
             }
             const tasks = await listAdminMessages(env.DB, { limit });
+            let heldActions = [];
             if (trustGate) {
               const actionIds = tasks
                 .map((t) => t.trust_action_id)
@@ -204,8 +205,14 @@ export default {
                   // Non-fatal: still render messages even if TrustGate enrichment fails.
                 }
               }
+              try {
+                const reviewState = await trustGate.listReviewState();
+                heldActions = reviewState?.held_actions || [];
+              } catch {
+                // Non-fatal: still render D1 messages if TrustGate is unavailable.
+              }
             }
-            return json({ tasks });
+            return json({ tasks, held_actions: heldActions });
           }
           case "/api/task": {
             const id = searchParams.get("id") || "";

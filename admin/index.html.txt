@@ -26,7 +26,7 @@
         Messages <span id="tab-messages-count" class="tab-pill" hidden>0</span>
       </button>
       <button id="tab-review" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-review">
-        Review Queue <span id="tab-review-count" class="tab-pill open" hidden>0</span>
+        Needs attention <span id="tab-review-count" class="tab-pill open" hidden>0</span>
       </button>
       <button id="tab-agents" class="tab" type="button" role="tab" aria-selected="false" aria-controls="view-agents">
         Agents &amp; Invites <span id="tab-agents-count" class="tab-pill" hidden>0</span>
@@ -67,6 +67,7 @@
           <div class="filters">
             <select id="filter-status" aria-label="Filter by status">
               <option value="">All statuses</option>
+              <option value="review">Blocked on review</option>
               <option value="pending">Pending</option>
               <option value="claimed">Claimed</option>
               <option value="done">Done</option>
@@ -86,18 +87,18 @@
       </div>
     </section>
 
-    <!-- TAB 2: PROGRESSIVE TRUST REVIEW QUEUE -->
+    <!-- TAB 2: NEEDS ATTENTION INBOX -->
     <section id="view-review" class="audit-view" role="tabpanel" aria-labelledby="tab-review" hidden>
       <div class="audit-inner">
         <div class="roster-head">
           <div>
-            <h2>Review Queue</h2>
-            <p class="hint">Exact messages waiting for your approval or sitting in a cancellation window before entering the recipient's inbox.</p>
+            <h2>Needs attention</h2>
+            <p class="hint">Action inbox for messages blocked on your approval, queued deliveries in a cancellation window, and trust upgrade suggestions.</p>
           </div>
           <button id="review-refresh" type="button" class="secondary">Reload</button>
         </div>
 
-        <div class="approval-tabs" role="group" aria-label="Review queue filter">
+        <div class="approval-tabs" role="group" aria-label="Needs attention filter">
           <button id="rtab-needs" type="button" aria-pressed="true">
             Needs approval <span id="rtab-needs-count" class="rtab-count">0</span>
           </button>
@@ -328,7 +329,7 @@
     </button>
     <button id="mnav-review" type="button" class="mobile-nav-item" role="menuitemradio" aria-checked="false">
       <svg class="mnav-ico" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 2.8 16 5.2v4.6c0 3.7-2.5 6.4-6 7.5-3.5-1.1-6-3.8-6-7.5V5.2L10 2.8Z"/><path d="m7.5 10.1 1.7 1.7 3.4-3.6"/></svg>
-      <span class="mnav-label">Review Queue</span>
+      <span class="mnav-label">Needs attention</span>
       <span id="mnav-review-count" class="mnav-pill open" hidden>0</span>
     </button>
     <button id="mnav-agents" type="button" class="mobile-nav-item" role="menuitemradio" aria-checked="false">

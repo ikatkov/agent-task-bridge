@@ -111,6 +111,94 @@ code { font-family: var(--mono); font-size: 0.88em; }
 .channel-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--open-on-dark); }
 .channel-btn.active .channel-dot { background: #b87300; }
 
+/* Retired channels drawer in Messages sidebar (half-translucent preview + Show more edge) */
+.channels-retired {
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+}
+.channels-retired-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 10px 6px;
+}
+.channels-retired-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--frame-muted);
+}
+.channels-retired-count {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  color: var(--frame-text);
+  font-size: 11px;
+  line-height: 17px;
+  font-variant-numeric: tabular-nums;
+}
+.channels-retired-toggle {
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.16);
+  color: var(--frame-text);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+.channels-retired-toggle:hover:not(:disabled) { background: rgba(255, 255, 255, 0.16); color: #fff; }
+.channels-retired-preview {
+  position: relative;
+  border-radius: 8px;
+  overflow: hidden;
+}
+.channels-retired-fade {
+  opacity: 0.52;
+  pointer-events: none;
+  user-select: none;
+  -webkit-mask-image: linear-gradient(to bottom, #000 18%, rgba(0, 0, 0, 0.35) 64%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 18%, rgba(0, 0, 0, 0.35) 64%, transparent 100%);
+  transition: opacity 0.16s ease;
+}
+.channels-retired-fade .channel-btn { padding-bottom: 24px; }
+.channels-retired-preview:hover .channels-retired-fade { opacity: 0.72; }
+.channels-retired-edge {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  width: 100%;
+  padding: 16px 10px 6px;
+  border: 0;
+  border-bottom: 1px dashed rgba(211, 226, 232, 0.28);
+  border-radius: 0 0 8px 8px;
+  background: linear-gradient(to bottom, rgba(14, 42, 53, 0), rgba(14, 42, 53, 0.88) 58%, var(--frame) 100%);
+  color: #8fd2df;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+}
+.channels-retired-edge:hover:not(:disabled) {
+  background: linear-gradient(to bottom, rgba(23, 55, 67, 0.15), rgba(23, 55, 67, 0.94) 58%, #173743 100%);
+  color: #fff;
+}
+.channels-retired-edge.collapse {
+  position: static;
+  margin-top: 4px;
+  padding: 6px 10px;
+  background: rgba(255, 255, 255, 0.05);
+}
+.channels-retired-list .channel-btn { opacity: 0.72; }
+.channels-retired-list .channel-btn:hover,
+.channels-retired-list .channel-btn.active { opacity: 1; }
+.channels-retired-list .avatar { filter: grayscale(0.75); }
+
 .chat-pane { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--paper); border-top-left-radius: 12px; overflow: hidden; }
 .chat-header { flex: none; min-height: 60px; padding: 9px 20px; display: flex; align-items: center; gap: 14px; border-bottom: 1px solid var(--line); }
 .chat-heading { flex: 1; min-width: 0; }
@@ -132,11 +220,30 @@ code { font-family: var(--mono); font-size: 0.88em; }
 .day-divider::before, .day-divider::after { content: ""; flex: 1; height: 1px; background: var(--line); }
 
 /* An exchange: ask, rail, reply */
-.exchange { --rail: var(--accent); --rail-style: solid; margin: 0 -20px; padding: 12px 20px; }
+.exchange { --rail: var(--accent); --rail-style: solid; margin: 0 -20px; padding: 12px 20px; transition: background 0.15s ease, opacity 0.15s ease; }
 .exchange:hover { background: #f8fafb; }
 .exchange.pending, .exchange.claimed { --rail: var(--open); --rail-style: dashed; }
+.exchange.review { --rail: var(--open); --rail-style: dashed; background: #fffcf5; border-left: 3px solid var(--open); padding-left: 17px; }
+.exchange.review:hover { background: #fff7e6; }
 .exchange.failed { --rail: var(--bad); }
 .exchange.cancelled { --rail: #a3b3ba; --rail-style: dashed; }
+.exchange.retired-exchange { opacity: 0.68; }
+.exchange.retired-exchange:hover, .exchange.retired-exchange.highlighted { opacity: 1; }
+.exchange.highlighted { background: #eaf6f9; box-shadow: inset 3px 0 0 var(--accent); }
+.msg-time-btn {
+  padding: 0 3px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 18px;
+  font-variant-numeric: tabular-nums;
+}
+.msg-time-btn:hover:not(:disabled) { background: #e6eef1; color: var(--ink); }
+.review-inline-actions { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: 4px; }
+.review-inline-actions button { padding: 3px 10px; font-size: 12.5px; line-height: 18px; }
 .msg-row { position: relative; display: flex; align-items: flex-start; gap: 12px; }
 .msg-row.ask { padding-bottom: 12px; }
 .msg-row.ask::after { content: ""; position: absolute; left: 17px; top: 42px; bottom: 0; border-left: 2px var(--rail-style) var(--rail); }
@@ -171,12 +278,12 @@ code { font-family: var(--mono); font-size: 0.88em; }
 .msg-time { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .msg-head .msg-cancel { margin-left: auto; padding: 1px 10px; font-size: 13px; }
 .msg-status { padding-top: 3px; font-size: 14px; color: var(--muted); }
-.pending .msg-status, .claimed .msg-status { color: #7a5000; }
+.pending .msg-status, .claimed .msg-status, .review .msg-status { color: #7a5000; }
 
 .badge { display: inline-block; padding: 0 8px; border-radius: 5px; background: #e6eef1; color: #2b4450; font-size: 12px; font-weight: 600; line-height: 20px; overflow-wrap: anywhere; }
 .badge.kind { background: transparent; box-shadow: inset 0 0 0 1px var(--line); color: var(--muted); font-weight: 500; }
 .badge.active, .badge.done { background: #d9f0e4; color: #125436; }
-.badge.pending, .badge.claimed { background: #ffedc7; color: #6d4700; }
+.badge.pending, .badge.claimed, .badge.review { background: #ffedc7; color: #6d4700; }
 .badge.revoked, .badge.failed, .badge.expired, .badge.warn { background: #fbe2df; color: #8c231d; }
 .badge.cancelled { background: #e9edef; color: #4d5f68; }
 button.badge.thread-link { border: 0; color: var(--accent-deep); }
@@ -579,10 +686,9 @@ ul.list .edit-panel .actions button { padding: 7px 14px; font-size: 14px; }
 .pattern-chip.familiar { background: #e5f6ed; border-color: #96d1b5; color: #125436; }
 .pattern-chip.corrected { background: #fbe2df; border-color: #dfb5b2; color: #8c231d; }
 
-/* Inline exchange trust provenance & Should have asked me */
+/* Inline ask trust provenance & wakeup status (sits inside the ask row body, above any reply) */
 .msg-trust-foot {
   margin-top: 6px;
-  margin-left: 48px;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -602,7 +708,6 @@ ul.list .edit-panel .actions button { padding: 7px 14px; font-size: 14px; }
 .msg-trust-foot .text-link-btn:hover:not(:disabled) { background: #e4f3f6; }
 .msg-trust-foot .text-link-btn.warn-btn { color: var(--bad); }
 .msg-trust-foot .text-link-btn.warn-btn:hover:not(:disabled) { background: #fbe2df; }
-@media (max-width: 760px) { .msg-trust-foot { margin-left: 30px; } }
 
 /* Docked Trust & Why Side Panel (from progressive-trust UX) */
 .side-panel-backdrop {

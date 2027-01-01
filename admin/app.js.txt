@@ -13,6 +13,14 @@ let reviewLoaded = false;
 let reviewSubTab = "needs";
 let editingAgentId = null;
 let revokedExpanded = false;
+let retiredChannelsExpanded = false;
+let focusedTaskId = null;
+let messagesLoaded = false;
+let messagesPaneOpen = false;
+let pendingFocusScroll = false;
+let pendingAuditEventId = null;
+let suppressHistory = false;
+let lastAppliedHash = null;
 let mobileMenuOpen = false;
 let mobileConnectCard = null;
 let inviteTrustLevel = "always_ask";
@@ -21,18 +29,11 @@ let sidePanelState = null; // { kind: 'trust' | 'why', agentId?, actionId?, view
 
 const TAB_TITLES = {
   messages: "Messages",
-  review: "Review Queue",
+  review: "Needs attention",
   agents: "Agents & Invites",
   audit: "Audit Log",
 };
-let activeTab =
-  location.hash === "#review"
-    ? "review"
-    : location.hash === "#agents"
-    ? "agents"
-    : location.hash === "#audit"
-    ? "audit"
-    : "messages";
+let activeTab = "messages";
 let selectedChannel = "all";
 
 // Posts (task.id + ":ask" / ":reply") and payload drawers the operator opened.
@@ -164,13 +165,13 @@ function fmtShortWindow(seconds) {
 function trustConsequences(mode, windowSeconds) {
   if (mode === "always_ask") {
     return [
-      "Each message waits in Review Queue for you to review its exact contents.",
+      "Each message waits in Needs attention for you to review its exact contents.",
       "Recipients never see held messages until you approve them.",
     ];
   }
   if (mode === "wait_then_act") {
     return [
-      `Permitted messages wait in Review Queue → Queued for ${fmtDuration(windowSeconds)}.`,
+      `Permitted messages wait in Needs attention → Queued for ${fmtDuration(windowSeconds)}.`,
       "They deliver when the window ends unless you stop them or release them sooner.",
       "The sending agent is told each message is queued and can continue other work or wait.",
     ];
@@ -184,7 +185,7 @@ function trustConsequences(mode, windowSeconds) {
   }
   return [
     "All messages permitted by this agent's direction scope deliver without asking.",
-    "You can still click 'Should have asked me' on any completed message to move trust down.",
+    'You can still click Demote to "Accept most" on any completed message to move trust down.',
   ];
 }
 
@@ -305,7 +306,7 @@ function plural(n, word) {
 }
 
 function isOpen(task) {
-  return task.status === "pending" || task.status === "claimed";
+  return task.status === "pending" || task.status === "claimed" || task.status === "review";
 }
 
 function formatScope(scope, targetName) {
@@ -877,10 +878,13 @@ function syncMobileDock() {
 
   const counts = currentState?.task_counts || { total_tasks: 0, open_tasks: 0 };
   const revCounts = currentState?.review_counts || { held: 0, promotions_ready: 0 };
-  const revTotal = (revCounts.held || 0) + (revCounts.promotions_ready || 0);
+  const heldCount = revCounts.held || 0;
+  const revTotal = heldCount + (revCounts.promotions_ready || 0);
   const activeAgents = (currentState?.agents || []).filter((a) => a.state === "active").length;
 
-  const msgCount = counts.open_tasks || counts.total_tasks;
+  const msgOpen = (counts.open_tasks || 0) + heldCount;
+  const msgTotal = (counts.total_tasks || 0) + heldCount;
+  const msgCount = msgOpen || msgTotal;
   const setPill = (id, count, open) => {
     const node = el(id);
     if (!node) return;
@@ -888,7 +892,7 @@ function syncMobileDock() {
     node.className = open ? "mnav-pill open" : "mnav-pill";
     node.hidden = count === 0;
   };
-  setPill("mnav-messages-count", msgCount, counts.open_tasks > 0);
+  setPill("mnav-messages-count", msgCount, msgOpen > 0);
   setPill("mnav-review-count", revTotal, true);
   setPill("mnav-agents-count", activeAgents, false);
 
@@ -898,7 +902,7 @@ function syncMobileDock() {
     let curOpen = false;
     if (activeTab === "messages") {
       curCount = msgCount;
-      curOpen = counts.open_tasks > 0;
+      curOpen = msgOpen > 0;
     } else if (activeTab === "review") {
       curCount = revTotal;
       curOpen = true;
@@ -918,14 +922,175 @@ function syncMobileDock() {
     if (showUrgent) {
       urgentLabel.textContent = String(revTotal);
       urgentPill.title = revCounts.held > 0
-        ? `${revCounts.held} waiting for review`
+        ? `${revCounts.held} blocked on review`
         : `${revCounts.promotions_ready} ready to graduate`;
     }
   }
 }
 
-function switchTab(tab) {
-  if (tab !== "audit") closeAuditPanel();
+function parseHashState(rawHash) {
+  const clean = String(rawHash || "").replace(/^#/, "");
+  const qIdx = clean.indexOf("?");
+  const rawTab = (qIdx === -1 ? clean : clean.slice(0, qIdx)).trim().toLowerCase();
+  const tab =
+    rawTab === "review" || rawTab === "attention"
+      ? "review"
+      : rawTab === "agents"
+      ? "agents"
+      : rawTab === "audit"
+      ? "audit"
+      : "messages";
+  const params = new URLSearchParams(qIdx === -1 ? "" : clean.slice(qIdx + 1));
+  return {
+    tab,
+    ch: params.get("ch") || "all",
+    pane: params.get("pane") || "",
+    status: params.get("status") || "",
+    raw: params.get("raw") === "1",
+    focus: params.get("focus") || null,
+    open: params.get("open")
+      ? params
+          .get("open")
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [],
+    retired: params.get("retired") === "1",
+    sub: params.get("sub") || "needs",
+    edit: params.get("edit") || null,
+    revoked: params.get("revoked") === "1",
+    panel: params.get("panel") || null,
+    q: params.get("q") || "",
+    cat: params.get("cat") || "",
+    actor: params.get("actor") || "",
+    tz: params.get("tz") || "",
+    ev: params.get("ev") || null,
+  };
+}
+
+function buildHashState() {
+  const params = new URLSearchParams();
+  if (activeTab === "messages") {
+    if (selectedChannel && selectedChannel !== "all") params.set("ch", selectedChannel);
+    else if (messagesPaneOpen) params.set("pane", "chat");
+    const statusVal = el("filter-status")?.value || "";
+    if (statusVal) params.set("status", statusVal);
+    if (el("toggle-raw")?.checked) params.set("raw", "1");
+    if (focusedTaskId) params.set("focus", focusedTaskId);
+    if (expandedPosts.size > 0) params.set("open", [...expandedPosts].sort().join(","));
+    if (retiredChannelsExpanded) params.set("retired", "1");
+  } else if (activeTab === "review") {
+    if (reviewSubTab && reviewSubTab !== "needs") params.set("sub", reviewSubTab);
+  } else if (activeTab === "agents") {
+    if (editingAgentId) params.set("edit", editingAgentId);
+    if (revokedExpanded) params.set("revoked", "1");
+  } else if (activeTab === "audit") {
+    const q = el("audit-search")?.value.trim() || "";
+    const cat = el("audit-category")?.value || "";
+    const actor = el("audit-actor")?.value || "";
+    if (q) params.set("q", q);
+    if (cat) params.set("cat", cat);
+    if (actor) params.set("actor", actor);
+    if (auditUtc) params.set("tz", "utc");
+    const evId = auditSelected?.dataset?.eventId || pendingAuditEventId;
+    if (evId) params.set("ev", String(evId));
+  }
+  if (sidePanelState) {
+    if (sidePanelState.kind === "trust" && sidePanelState.agentId) {
+      params.set("panel", "trust:" + sidePanelState.agentId);
+    } else if (sidePanelState.kind === "why" && sidePanelState.actionId) {
+      params.set("panel", "why:" + sidePanelState.actionId);
+    }
+  }
+  const qs = params.toString();
+  return "#" + activeTab + (qs ? "?" + qs : "");
+}
+
+function syncUrl({ push = false } = {}) {
+  if (suppressHistory) return;
+  const nextHash = buildHashState();
+  lastAppliedHash = nextHash;
+  if (nextHash === location.hash) return;
+  if (push) history.pushState(null, "", nextHash);
+  else history.replaceState(null, "", nextHash);
+}
+
+function applyHashState(rawHash, { isBoot = false } = {}) {
+  const normalized = rawHash || "#messages";
+  if (!isBoot && normalized === lastAppliedHash) return;
+  lastAppliedHash = normalized;
+  const parsed = parseHashState(normalized);
+  suppressHistory = true;
+  try {
+    switchTab(parsed.tab, { updateUrl: false });
+
+    selectedChannel = parsed.ch || "all";
+    messagesPaneOpen = Boolean((parsed.ch && parsed.ch !== "all") || parsed.focus || parsed.pane === "chat");
+    el("view-messages").classList.toggle("chat-open", messagesPaneOpen);
+    const filterEl = el("filter-status");
+    if (filterEl) filterEl.value = parsed.status || "";
+    const rawEl = el("toggle-raw");
+    if (rawEl) rawEl.checked = Boolean(parsed.raw);
+    focusedTaskId = parsed.focus || null;
+    pendingFocusScroll = Boolean(focusedTaskId);
+    stickToLatest = !focusedTaskId;
+    expandedPosts.clear();
+    for (const key of parsed.open) expandedPosts.add(key);
+    retiredChannelsExpanded = Boolean(parsed.retired);
+
+    const sub = parsed.sub === "queued" || parsed.sub === "recent" ? parsed.sub : "needs";
+    setReviewSubTab(sub, { updateUrl: false });
+
+    editingAgentId = parsed.edit || null;
+    revokedExpanded = Boolean(parsed.revoked);
+
+    const aSearch = el("audit-search");
+    const aCat = el("audit-category");
+    const aActor = el("audit-actor");
+    if (aSearch) aSearch.value = parsed.q || "";
+    if (aCat) aCat.value = parsed.cat || "";
+    if (aActor) aActor.value = parsed.actor || "";
+    auditUtc = parsed.tz === "utc";
+    const aZone = el("audit-zone");
+    if (aZone) aZone.textContent = auditUtc ? "UTC" : "Local time";
+    pendingAuditEventId = parsed.ev || null;
+
+    if (messagesLoaded) {
+      feedSignature = "";
+      renderMessagesView(currentTasks);
+    }
+    if (currentState?.agents) {
+      renderAgents(currentState.agents);
+    }
+    if (auditLoaded && activeTab === "audit") {
+      renderAuditLog();
+    }
+
+    if (parsed.panel && parsed.panel.startsWith("trust:")) {
+      const id = parsed.panel.slice(6);
+      if (!sidePanelState || sidePanelState.kind !== "trust" || sidePanelState.agentId !== id) {
+        openTrustPanel(id, null, { updateUrl: false });
+      }
+    } else if (parsed.panel && parsed.panel.startsWith("why:")) {
+      const id = parsed.panel.slice(4);
+      if (!sidePanelState || sidePanelState.kind !== "why" || sidePanelState.actionId !== id) {
+        openWhyPanel(id, { updateUrl: false });
+      }
+    } else if (sidePanelState) {
+      closeSidePanel({ updateUrl: false });
+    }
+  } finally {
+    suppressHistory = false;
+  }
+  if (isBoot) {
+    const canonical = buildHashState();
+    lastAppliedHash = canonical;
+    if (canonical !== location.hash) history.replaceState(null, "", canonical);
+  }
+}
+
+function switchTab(tab, { updateUrl = true } = {}) {
+  if (tab !== "audit") closeAuditPanel({ updateUrl: false });
   activeTab = tab;
   setMobileMenu(false);
   const views = [
@@ -946,7 +1111,7 @@ function switchTab(tab) {
     }
   }
   syncMobileDock();
-  history.replaceState(null, "", "#" + tab);
+  if (updateUrl) syncUrl({ push: true });
   if (tab === "review" && !reviewLoaded) refreshReview();
   if (tab === "audit" && !auditLoaded) refreshAudit();
 }
@@ -1059,12 +1224,58 @@ function populateTargetSelect(selectEl, receivers) {
 
 /* ---------- Messages: channel sidebar ---------- */
 
+function isAgentRetiredById(id) {
+  if (!id || !currentState?.agents) return false;
+  const ag = currentState.agents.find((a) => a.id === id);
+  return Boolean(ag && (ag.state === "revoked" || ag.state === "expired"));
+}
+
+function heldActionToMessage(a) {
+  const facts = a.spec?.facts || {};
+  const payloadSpec = a.spec?.payload || {};
+  const senderId = facts.senderId || a.spec?.caller?.actor || null;
+  const recipientId = facts.recipientId || payloadSpec.recipientId || payloadSpec.to || null;
+  const sender = facts.senderName || (senderId ? senderId.slice(0, 8) : "unknown");
+  const recipient = facts.recipientName || payloadSpec.to || (recipientId ? recipientId.slice(0, 8) : "unknown");
+  return {
+    id: a.id,
+    is_held: true,
+    status: "review",
+    supervision_rung: a.supervisionRung || "always_ask",
+    eligible_after: a.eligibleAfter || null,
+    digest: a.spec?.digest || "",
+    decision_basis: a.decisionBasis || null,
+    raw_action: a,
+    key: payloadSpec.key ?? null,
+    thread_id: payloadSpec.thread_id ?? null,
+    sender_id: senderId,
+    sender,
+    sender_retired: isAgentRetiredById(senderId),
+    recipient_id: recipientId,
+    recipient,
+    recipient_retired: isAgentRetiredById(recipientId),
+    kind: facts.kind || payloadSpec.kind || "message",
+    payload: payloadSpec.payload ?? {},
+    result: null,
+    attempts: 0,
+    max_attempts: payloadSpec.max_attempts ?? 3,
+    created_at: new Date(a.createdAt).toISOString(),
+    updated_at: new Date(a.updatedAt || a.createdAt).toISOString(),
+    trust_action_id: a.id,
+    trust_approved_by: null,
+    nudge_status: null,
+    nudge_at: null,
+    payload_truncated: false,
+    result_truncated: false,
+  };
+}
+
 function channelKeyFor(task) {
   if (task.thread_id) return "thread:" + task.thread_id;
   const a = task.sender_id || task.sender;
   const b = task.recipient_id || task.recipient;
   const pair = [a, b].sort();
-  return "dm:" + pair.join("\u0000");
+  return "dm:" + pair.join(",");
 }
 
 function dmPartiesFor(task) {
@@ -1072,7 +1283,7 @@ function dmPartiesFor(task) {
   const r = { id: task.recipient_id || task.recipient, label: task.recipient, retired: Boolean(task.recipient_retired) };
   const ordered = s.id <= r.id ? [s, r] : [r, s];
   const labels = ordered.map((p) => (p.retired && p.id ? `${p.label} (retired)` : p.label));
-  return { label: labels.join(" ↔ "), avatars: ordered.map((p) => p.label) };
+  return { label: labels.join(" ↔ "), avatars: ordered.map((p) => p.label), retired: s.retired || r.retired };
 }
 
 function channelLabelFor(key, channels = []) {
@@ -1087,18 +1298,21 @@ function buildChannels(tasks) {
   const map = new Map();
   for (const t of tasks) {
     const key = channelKeyFor(t);
+    const dm = key.startsWith("dm:") ? dmPartiesFor(t) : null;
     let entry = map.get(key);
     if (!entry) {
-      const dm = key.startsWith("dm:") ? dmPartiesFor(t) : null;
       entry = {
         key,
         label: dm ? dm.label : channelLabelFor(key),
         avatars: dm ? dm.avatars : [],
+        retired: Boolean(dm && dm.retired),
         count: 0,
         hasOpen: false,
         latest: t,
       };
       map.set(key, entry);
+    } else if (dm && !dm.retired) {
+      entry.retired = false;
     }
     entry.count++;
     if (isOpen(t)) entry.hasOpen = true;
@@ -1106,17 +1320,51 @@ function buildChannels(tasks) {
   return [...map.values()];
 }
 
-function openChannel(key) {
+function openChannel(key, { push = true, focusId = null } = {}) {
   selectedChannel = key;
-  stickToLatest = true;
+  focusedTaskId = focusId;
+  pendingFocusScroll = Boolean(focusId);
+  stickToLatest = !focusId;
+  messagesPaneOpen = true;
   el("view-messages").classList.add("chat-open"); // Small screens show one pane at a time.
+  if (push) syncUrl({ push: true });
   renderMessagesView(currentTasks);
 }
 
-function makeChannelButton(item) {
-  const active = item.key === selectedChannel;
-  const btn = makeButton(active ? "channel-btn active" : "channel-btn", "", () => openChannel(item.key));
-  btn.dataset.key = item.key;
+function focusMessage(taskId) {
+  focusedTaskId = focusedTaskId === taskId ? null : taskId;
+  if (focusedTaskId) {
+    pendingFocusScroll = true;
+    stickToLatest = false;
+  }
+  syncUrl({ push: true });
+  renderMessagesView(currentTasks);
+}
+
+function openMessageInChannel(channelKey, taskId) {
+  switchTab("messages", { updateUrl: false });
+  closeSidePanel({ updateUrl: false });
+  const target = currentTasks.find((t) => t.id === taskId);
+  const statusEl = el("filter-status");
+  if (statusEl && statusEl.value && (!target || target.status !== statusEl.value)) {
+    statusEl.value = "";
+  }
+  selectedChannel = channelKey || "all";
+  focusedTaskId = taskId;
+  pendingFocusScroll = true;
+  stickToLatest = false;
+  messagesPaneOpen = true;
+  el("view-messages").classList.add("chat-open");
+  syncUrl({ push: true });
+  feedSignature = "";
+  renderMessagesView(currentTasks);
+}
+
+function makeChannelButton(item, { inert = false } = {}) {
+  const active = !inert && item.key === selectedChannel;
+  const btn = makeButton(active ? "channel-btn active" : "channel-btn", "", inert ? null : () => openChannel(item.key));
+  if (inert) btn.tabIndex = -1;
+  btn.dataset.key = inert ? "preview:" + item.key : item.key;
   btn.title = item.label;
   if (active) btn.setAttribute("aria-current", "true");
 
@@ -1136,7 +1384,7 @@ function makeChannelButton(item) {
   const right = make("span", "channel-right");
   if (item.hasOpen) {
     const dot = make("span", "channel-dot");
-    dot.title = "Open or in-progress message";
+    dot.title = "Open or blocked on review";
     dot.setAttribute("role", "img");
     dot.setAttribute("aria-label", "Has open work");
     right.append(dot);
@@ -1152,7 +1400,7 @@ function renderChannels(tasks) {
     ...ch,
     preview: `${ch.latest.sender}: ${previewText(extractProse(ch.latest.payload, PAYLOAD_KEYS).text)}`,
   }));
-  if (selectedChannel !== "all" && !channels.some((c) => c.key === selectedChannel)) {
+  if (messagesLoaded && selectedChannel !== "all" && !channels.some((c) => c.key === selectedChannel)) {
     selectedChannel = "all";
   }
 
@@ -1165,10 +1413,74 @@ function renderChannels(tasks) {
       preview: tasks[0] ? `Latest: ${tasks[0].sender} → ${tasks[0].recipient}` : "No messages yet",
     }),
   ];
-  for (const [title, prefix] of [["Threads", "thread:"], ["Agent pairs", "dm:"]]) {
-    const group = channels.filter((c) => c.key.startsWith(prefix));
-    if (group.length) nodes.push(make("h2", "channel-group", title), ...group.map(makeChannelButton));
+  const threads = channels.filter((c) => c.key.startsWith("thread:"));
+  if (threads.length) nodes.push(make("h2", "channel-group", "Threads"), ...threads.map((c) => makeChannelButton(c)));
+
+  const activeDms = channels.filter((c) => c.key.startsWith("dm:") && !c.retired);
+  if (activeDms.length) {
+    nodes.push(make("h2", "channel-group", "Agent pairs"), ...activeDms.map((c) => makeChannelButton(c)));
   }
+
+  const retiredDms = channels.filter((c) => c.key.startsWith("dm:") && c.retired);
+  if (retiredDms.length) {
+    const showAllRetired = retiredChannelsExpanded || retiredDms.some((c) => c.key === selectedChannel);
+    const sec = make("section", "channels-retired");
+    const head = make("div", "channels-retired-head");
+    const titleWrap = make("div", "channels-retired-title");
+    titleWrap.append(make("span", "", "Retired"), make("span", "channels-retired-count", String(retiredDms.length)));
+    head.append(titleWrap);
+
+    if (showAllRetired) {
+      const lessBtn = makeButton("channels-retired-toggle", "Show less", () => {
+        retiredChannelsExpanded = false;
+        if (retiredDms.some((c) => c.key === selectedChannel)) {
+          selectedChannel = "all";
+          focusedTaskId = null;
+        }
+        syncUrl({ push: true });
+        renderMessagesView(currentTasks);
+      });
+      lessBtn.dataset.key = "retired-channels-toggle";
+      head.append(lessBtn);
+      sec.append(head);
+
+      const listWrap = make("div", "channels-retired-list");
+      for (const ch of retiredDms) listWrap.append(makeChannelButton(ch));
+      const bottomEdge = makeButton("channels-retired-edge collapse", "Show less", () => {
+        retiredChannelsExpanded = false;
+        if (retiredDms.some((c) => c.key === selectedChannel)) {
+          selectedChannel = "all";
+          focusedTaskId = null;
+        }
+        syncUrl({ push: true });
+        renderMessagesView(currentTasks);
+      });
+      sec.append(listWrap, bottomEdge);
+    } else {
+      sec.append(head);
+      const preview = make("div", "channels-retired-preview");
+      const fadeWrap = make("div", "channels-retired-fade");
+      fadeWrap.setAttribute("aria-hidden", "true");
+      fadeWrap.append(makeChannelButton(retiredDms[0], { inert: true }));
+
+      const extraCount = retiredDms.length - 1;
+      const edgeLabel = extraCount > 0 ? `Show more (+${extraCount} older)` : "Show retired";
+      const edgeBtn = makeButton("channels-retired-edge", edgeLabel, () => {
+        retiredChannelsExpanded = true;
+        syncUrl({ push: true });
+        renderChannels(currentTasks);
+      });
+      edgeBtn.dataset.key = "retired-channels-toggle";
+      edgeBtn.setAttribute(
+        "aria-label",
+        `Show ${retiredDms.length} retired conversation${retiredDms.length === 1 ? "" : "s"}`
+      );
+      preview.append(fadeWrap, edgeBtn);
+      sec.append(preview);
+    }
+    nodes.push(sec);
+  }
+
   replaceKeepingFocus(el("channel-list"), ...nodes);
   return channels;
 }
@@ -1244,6 +1556,7 @@ function makePost(key, prose, { taskId = null, truncated = false } = {}) {
   const toggle = makeButton("post-toggle", "", () => {
     const expanded = !expandedPosts.has(key);
     setPostExpanded(post, key, expanded);
+    syncUrl({ push: true });
     if (expanded && truncated && taskId) {
       toggle.textContent = "Loading full message…";
       loadFullTask(taskId);
@@ -1331,11 +1644,21 @@ function makeAskRow(t, leaseExpired, showRaw) {
   const senderLabel = t.sender_retired && t.sender_id ? `${t.sender} (retired · ${t.sender_id.slice(0, 6)})` : t.sender;
   const recipientLabel =
     t.recipient_retired && t.recipient_id ? `${t.recipient} (retired · ${t.recipient_id.slice(0, 6)})` : t.recipient;
+
+  const tsBtn = makeButton("msg-time-btn", "", () => focusMessage(t.id));
+  tsBtn.title = `Highlight & link this message · ${fmtIso(t.created_at)}`;
+  tsBtn.dataset.key = "focus:" + t.id;
+  tsBtn.append(makeTimestamp(t.created_at));
+
+  const statusBadge = t.is_held
+    ? badge(t.supervision_rung === "wait_then_act" ? 'Queued · "Wait, then act"' : "Blocked on review", "review")
+    : badge(capitalize(t.status), t.status);
+
   head.append(
     make("span", "msg-author", senderLabel),
     make("span", "msg-to", `→ ${recipientLabel}`),
-    makeTimestamp(t.created_at),
-    badge(capitalize(t.status), t.status),
+    tsBtn,
+    statusBadge,
     badge(t.kind, "kind")
   );
   if (t.thread_id && selectedChannel === "all") {
@@ -1344,9 +1667,11 @@ function makeAskRow(t, leaseExpired, showRaw) {
     jump.dataset.key = "thread:" + t.id;
     head.append(jump);
   }
-  if (t.status === "pending" || leaseExpired) head.append(makeCancelButton(t));
+  if (!t.is_held && (t.status === "pending" || leaseExpired)) head.append(makeCancelButton(t));
   body.append(head);
   appendContent(body, t.id + ":ask", t.payload, PAYLOAD_KEYS, "Full payload", showRaw, t.id, Boolean(t.payload_truncated));
+  const trustFoot = makeTrustFooter(t);
+  if (trustFoot) body.append(trustFoot);
   row.append(makeAvatar(t.sender), body);
   return row;
 }
@@ -1369,7 +1694,12 @@ function makeReplyRow(t, showRaw) {
 function makeStatusRow(t, leaseExpired) {
   const attempt = `attempt ${t.attempts}/${t.max_attempts}`;
   let text = "";
-  if (t.status === "pending") text = `Waiting for ${t.recipient} to poll…`;
+  if (t.is_held) {
+    text =
+      t.supervision_rung === "wait_then_act"
+        ? `Blocked on review — ${fmtDueTime(t.eligible_after)}. Not visible to ${t.recipient} yet.`
+        : `Blocked on review — ${whyAskedSentence(t.raw_action)} Not visible to ${t.recipient} yet.`;
+  } else if (t.status === "pending") text = `Waiting for ${t.recipient} to poll…`;
   else if (leaseExpired) text = `${t.recipient} claimed this but did not finish in time (${attempt}).`;
   else if (t.status === "claimed") text = `${t.recipient} is working on this (${attempt})…`;
   else if (t.status === "cancelled") text = `Cancelled before ${t.recipient} replied.`;
@@ -1382,6 +1712,73 @@ function makeStatusRow(t, leaseExpired) {
 }
 
 function makeTrustFooter(t) {
+  if (t.is_held) {
+    const foot = make("div", "msg-trust-foot");
+    const actions = make("div", "review-inline-actions");
+    if (t.supervision_rung === "wait_then_act") {
+      const releaseBtn = makeButton("", "Release now", async () => {
+        releaseBtn.disabled = true;
+        try {
+          await apiPost("/api/review/release", { id: t.id, expected_digest: t.digest });
+          setNotice(`Released ${t.sender} → ${t.recipient} [${t.kind}] now.`);
+          await refresh();
+        } catch (e) {
+          setNotice("Release failed: " + e.message, true);
+          releaseBtn.disabled = false;
+        }
+      });
+      const stopBtn = makeButton("danger", "Stop", async () => {
+        const reason = prompt(`Stop queued message from '${t.sender}' before delivery? Optional reason:`, "stopped");
+        if (reason === null) return;
+        stopBtn.disabled = true;
+        try {
+          await apiPost("/api/review/stop", { id: t.id, reason: reason.trim() || "stopped" });
+          setNotice(`Stopped queued message from ${t.sender}.`);
+          await refresh();
+        } catch (e) {
+          setNotice("Stop failed: " + e.message, true);
+          stopBtn.disabled = false;
+        }
+      });
+      actions.append(releaseBtn, stopBtn);
+    } else {
+      const approveBtn = makeButton("", "Approve", async () => {
+        approveBtn.disabled = true;
+        try {
+          await apiPost("/api/review/approve", { id: t.id, expected_digest: t.digest });
+          setNotice(`Approved ${t.sender} → ${t.recipient} [${t.kind}].`);
+          await refresh();
+        } catch (e) {
+          setNotice("Approve failed: " + e.message, true);
+          approveBtn.disabled = false;
+        }
+      });
+      const rejectBtn = makeButton("danger", "Reject", async () => {
+        const reason = prompt(`Reject message from '${t.sender}'? Optional reason:`, "rejected");
+        if (reason === null) return;
+        rejectBtn.disabled = true;
+        try {
+          await apiPost("/api/review/reject", { id: t.id, reason: reason.trim() || "rejected" });
+          setNotice(`Rejected message from ${t.sender} and reset its record.`);
+          await refresh();
+        } catch (e) {
+          setNotice("Reject failed: " + e.message, true);
+          rejectBtn.disabled = false;
+        }
+      });
+      actions.append(approveBtn, rejectBtn);
+    }
+    foot.append(actions);
+    foot.append(makeButton("text-link-btn", "Explain why", () => openWhyPanel(t.id)));
+    foot.append(
+      makeButton("text-link-btn", "Needs attention", () => {
+        setReviewSubTab(t.supervision_rung === "wait_then_act" ? "queued" : "needs", { updateUrl: false });
+        switchTab("review");
+      })
+    );
+    return foot;
+  }
+
   const nudgeBadge = makeNudgeBadge(t);
   const info = t.trust || {};
   const source = info.approval_source || t.trust_approved_by || null;
@@ -1490,11 +1887,14 @@ function renderMessagesView(tasks) {
     selectedChannel,
     statusFilter,
     showRaw,
+    focusedTaskId,
     new Date().toDateString(),
     mergedTasks.length > 0,
     ordered.map((t) => [
       t.id,
       t.status,
+      Boolean(t.is_held),
+      t.eligible_after || null,
       t.updated_at,
       t.attempts,
       isLeaseExpired(t),
@@ -1508,7 +1908,16 @@ function renderMessagesView(tasks) {
     ]),
   ]);
   if (signature === feedSignature) {
-    if (stickToLatest) scrollToLatest();
+    if (pendingFocusScroll && focusedTaskId) {
+      const targetNode = [...el("chat-feed").children].find((n) => n.dataset.id === focusedTaskId);
+      if (targetNode) {
+        targetNode.scrollIntoView({ block: "center", behavior: "smooth" });
+        pendingFocusScroll = false;
+        noteFeedScroll();
+      }
+    } else if (stickToLatest) {
+      scrollToLatest();
+    }
     return;
   }
   feedSignature = signature;
@@ -1534,21 +1943,28 @@ function renderMessagesView(tasks) {
       lastDay = day;
     }
     const leaseExpired = isLeaseExpired(t);
-    const group = make("article", `exchange ${t.status}`);
+    const retiredCls = t.sender_retired || t.recipient_retired ? " retired-exchange" : "";
+    const focusCls = t.id === focusedTaskId ? " highlighted" : "";
+    const group = make("article", `exchange ${t.status}${retiredCls}${focusCls}`);
     group.dataset.id = t.id;
     group.append(
       makeAskRow(t, leaseExpired, showRaw),
       t.result !== null && t.result !== undefined ? makeReplyRow(t, showRaw) : makeStatusRow(t, leaseExpired)
     );
-    const trustFoot = makeTrustFooter(t);
-    if (trustFoot) group.append(trustFoot);
     nodes.push(group);
   }
 
   const anchor = stickToLatest ? null : readingAnchor(feed);
   replaceKeepingFocus(feed, ...nodes);
   syncCollapsedPosts();
-  if (stickToLatest) {
+  if (pendingFocusScroll && focusedTaskId) {
+    const targetNode = [...feed.children].find((n) => n.dataset.id === focusedTaskId);
+    if (targetNode) {
+      targetNode.scrollIntoView({ block: "center", behavior: "smooth" });
+      pendingFocusScroll = false;
+      noteFeedScroll();
+    }
+  } else if (stickToLatest) {
     scrollToLatest();
   } else if (anchor) {
     const node = [...feed.children].find((n) => n.dataset.id === anchor.id);
@@ -1726,6 +2142,7 @@ function makeEditPanel(agent) {
         notify_email: nextEmail || null,
       });
       editingAgentId = null;
+      syncUrl({ push: true });
       setNotice(`Updated settings for ${nextAlias || agent.name}.`);
       await refresh();
     } catch (e) {
@@ -1735,6 +2152,7 @@ function makeEditPanel(agent) {
   });
   const cancelBtn = makeButton("secondary", "Cancel", () => {
     editingAgentId = null;
+    syncUrl({ push: true });
     renderAgents(currentState.agents);
   });
 
@@ -1755,6 +2173,7 @@ function makeAgentActions(agent) {
     }
     const editBtn = makeButton("secondary", "Edit", () => {
       editingAgentId = agent.id;
+      syncUrl({ push: true });
       renderAgents(currentState.agents);
       for (const sel of el("agents").querySelectorAll("select")) {
         if (sel.dataset.key === "scope:" + agent.id) sel.focus();
@@ -1932,6 +2351,7 @@ function renderAgents(agents) {
     if (revokedExpanded) {
       const lessBtn = makeButton("secondary revoked-toggle-btn", "Show less", () => {
         revokedExpanded = false;
+        syncUrl({ push: true });
         renderAgents(currentState.agents);
       });
       lessBtn.dataset.key = "revoked-toggle";
@@ -1948,6 +2368,7 @@ function renderAgents(agents) {
 
       const bottomEdge = makeButton("revoked-edge collapse", "Show less", () => {
         revokedExpanded = false;
+        syncUrl({ push: true });
         renderAgents(currentState.agents);
       });
       section.append(revPane, bottomEdge);
@@ -1964,6 +2385,7 @@ function renderAgents(agents) {
       const edgeLabel = extraCount > 0 ? `Show more (+${extraCount} older)` : "Show more";
       const edgeBtn = makeButton("revoked-edge", edgeLabel, () => {
         revokedExpanded = true;
+        syncUrl({ push: true });
         renderAgents(currentState.agents);
       });
       edgeBtn.dataset.key = "revoked-toggle";
@@ -2041,12 +2463,13 @@ function recentProvenanceSentence(a) {
   return capitalize(a.status);
 }
 
-function setReviewSubTab(next) {
+function setReviewSubTab(next, { updateUrl = true } = {}) {
   reviewSubTab = next;
   for (const name of ["needs", "queued", "recent"]) {
     const btn = el("rtab-" + name);
     if (btn) btn.setAttribute("aria-pressed", String(name === next));
   }
+  if (updateUrl) syncUrl({ push: true });
   renderReviewQueue();
 }
 
@@ -2131,6 +2554,10 @@ function renderReviewQueue() {
             rejectBtn.disabled = false;
           }
         });
+        const openMsgBtn = makeButton("secondary", "Open in Messages", () => {
+          const msg = heldActionToMessage(a);
+          openMessageInChannel(channelKeyFor(msg), a.id);
+        });
         const revokeBtn = makeButton("quiet", "Revoke sender", async () => {
           if (!confirm(`Revoke '${sender}'? Its token stops working and all held/pending messages are cancelled.`)) return;
           try {
@@ -2142,7 +2569,7 @@ function renderReviewQueue() {
           }
         });
 
-        actions.append(approveBtn, rejectBtn, revokeBtn);
+        actions.append(approveBtn, rejectBtn, openMsgBtn, revokeBtn);
         foot.append(meta, actions);
         li.append(head, reasonNote, bodyWrap, foot);
         ul.append(li);
@@ -2211,9 +2638,13 @@ function renderReviewQueue() {
             stopBtn.disabled = false;
           }
         });
+        const openMsgBtn = makeButton("secondary", "Open in Messages", () => {
+          const msg = heldActionToMessage(a);
+          openMessageInChannel(channelKeyFor(msg), a.id);
+        });
         const whyBtn = makeButton("quiet", "Explain why", () => openWhyPanel(a.id));
 
-        actions.append(releaseBtn, stopBtn, whyBtn);
+        actions.append(releaseBtn, stopBtn, openMsgBtn, whyBtn);
         foot.append(meta, actions);
         li.append(head, when, bodyWrap, foot);
         ul.append(li);
@@ -2244,6 +2675,14 @@ function renderReviewQueue() {
         );
         const sub = make("p", "trust-subtle", recentProvenanceSentence(a));
         const actions = make("div", "actions review-env-actions");
+        const linkedTask = currentTasks.find(
+          (t) => t.trust_action_id === a.id || (a.result?.task_id && t.id === a.result.task_id)
+        );
+        if (linkedTask) {
+          actions.append(
+            makeButton("secondary", "Open in Messages", () => openMessageInChannel(channelKeyFor(linkedTask), linkedTask.id))
+          );
+        }
         actions.append(makeButton("secondary", "Explain why", () => openWhyPanel(a.id)));
         const isAuto = ["wait_then_act", "accept_most", "autonomous"].includes(a.approvalSource);
         if (a.shouldHaveAsked) {
@@ -2365,13 +2804,14 @@ async function refreshReview() {
     reviewLoaded = true;
     renderReviewQueue();
   } catch (e) {
-    setNotice("Could not load review queue: " + e.message, true);
+    setNotice("Could not load Needs attention: " + e.message, true);
   }
 }
 
 /* ---------- Docked Trust & "Why this happened" Side Panel ---------- */
 
-function closeSidePanel() {
+function closeSidePanel({ updateUrl = true } = {}) {
+  const wasOpen = Boolean(sidePanelState);
   sidePanelState = null;
   const panel = el("side-panel");
   const backdrop = el("side-panel-backdrop");
@@ -2380,9 +2820,10 @@ function closeSidePanel() {
     panel.replaceChildren();
   }
   if (backdrop) backdrop.hidden = true;
+  if (updateUrl && wasOpen) syncUrl({ push: true });
 }
 
-async function openTrustPanel(agentId, proposedMode = null) {
+async function openTrustPanel(agentId, proposedMode = null, { updateUrl = true } = {}) {
   sidePanelState = {
     kind: "trust",
     agentId,
@@ -2391,6 +2832,7 @@ async function openTrustPanel(agentId, proposedMode = null) {
     pendingProposed: proposedMode,
     loading: true,
   };
+  if (updateUrl) syncUrl({ push: true });
   renderSidePanel();
   try {
     const view = await apiGet("/api/trust?agent_id=" + encodeURIComponent(agentId));
@@ -2414,7 +2856,7 @@ async function openTrustPanel(agentId, proposedMode = null) {
   }
 }
 
-async function openWhyPanel(actionId) {
+async function openWhyPanel(actionId, { updateUrl = true } = {}) {
   sidePanelState = {
     kind: "why",
     actionId,
@@ -2423,6 +2865,7 @@ async function openWhyPanel(actionId) {
     draft: null,
     loading: true,
   };
+  if (updateUrl) syncUrl({ push: true });
   renderSidePanel();
   try {
     const explanation = await apiGet("/api/action-explanation?id=" + encodeURIComponent(actionId));
@@ -2951,20 +3394,27 @@ let auditUtc = false;
 let auditLoading = false;
 let auditPaged = false;
 
-function closeAuditPanel() {
-  if (!auditSelected) return;
-  auditSelected.classList.remove("selected");
-  auditSelected.querySelector("button").setAttribute("aria-expanded", "false");
-  auditSelected = null;
-  auditPanel.close();
+function closeAuditPanel({ updateUrl = true } = {}) {
+  const wasOpen = Boolean(auditSelected);
+  if (auditSelected) {
+    auditSelected.classList.remove("selected");
+    auditSelected.querySelector("button").setAttribute("aria-expanded", "false");
+    auditSelected = null;
+    if (auditPanel.open) auditPanel.close();
+  }
+  if (updateUrl) {
+    pendingAuditEventId = null;
+    if (wasOpen) syncUrl({ push: true });
+  }
 }
 
-function inspectAuditEvent(item, row, stamp) {
-  if (auditSelected === row) return closeAuditPanel();
+function inspectAuditEvent(item, row, stamp, { updateUrl = true } = {}) {
+  if (auditSelected === row) return closeAuditPanel({ updateUrl });
   const { ev, name, actor, target, summary } = item;
   const d = ev.detail || {};
-  closeAuditPanel();
+  closeAuditPanel({ updateUrl: false });
   auditSelected = row;
+  pendingAuditEventId = String(ev.id);
   row.classList.add("selected");
   const button = row.querySelector("button");
   button.setAttribute("aria-expanded", "true");
@@ -3001,10 +3451,12 @@ function inspectAuditEvent(item, row, stamp) {
     button.focus({ preventScroll: true });
   }
   auditPanel.scrollTop = 0;
+  if (updateUrl) syncUrl({ push: true });
 }
 
 function renderAuditLog() {
-  closeAuditPanel();
+  const restoreId = pendingAuditEventId;
+  closeAuditPanel({ updateUrl: false });
   const query = el("audit-search").value.trim().toLowerCase();
   const category = el("audit-category").value;
   const actor = el("audit-actor").value;
@@ -3022,6 +3474,7 @@ function renderAuditLog() {
   const time = new Intl.DateTimeFormat("en-GB", { timeStyle: "medium", timeZone });
   const rows = document.createDocumentFragment();
   let lastDay;
+  let pendingMatch = null;
   for (const item of matches) {
     const { ev, name, target, summary } = item;
     const date = day.format(ev.at * 1000);
@@ -3035,6 +3488,7 @@ function renderAuditLog() {
       lastDay = date;
     }
     const row = make("tr");
+    row.dataset.eventId = String(ev.id);
     const stamp = date + " · " + clock + (auditUtc ? " UTC" : " local time");
     const action = make("td");
     const glyph = {
@@ -3053,8 +3507,14 @@ function renderAuditLog() {
     for (const cell of row.children) cell.title = cell.textContent;
     row.onclick = () => inspectAuditEvent(item, row, stamp);
     rows.append(row);
+    if (restoreId && String(ev.id) === String(restoreId)) {
+      pendingMatch = { item, row, stamp };
+    }
   }
   el("audit-list").replaceChildren(rows);
+  if (pendingMatch) {
+    inspectAuditEvent(pendingMatch.item, pendingMatch.row, pendingMatch.stamp, { updateUrl: false });
+  }
 }
 
 // Don't replace an investigation with page one on the 10-second dashboard poll.
@@ -3127,14 +3587,17 @@ async function refreshState() {
   }
 
   const counts = state.task_counts || { total_tasks: 0, open_tasks: 0 };
-  const msgPill = el("tab-messages-count");
-  msgPill.textContent = String(counts.open_tasks || counts.total_tasks);
-  msgPill.className = counts.open_tasks ? "tab-pill open" : "tab-pill";
-  msgPill.title = counts.open_tasks ? `${counts.open_tasks} open` : plural(counts.total_tasks, "message");
-  msgPill.hidden = counts.total_tasks === 0;
-
   const revCounts = state.review_counts || { held: 0, promotions_ready: 0 };
-  const revTotal = (revCounts.held || 0) + (revCounts.promotions_ready || 0);
+  const heldCount = revCounts.held || 0;
+  const msgOpen = (counts.open_tasks || 0) + heldCount;
+  const msgTotal = (counts.total_tasks || 0) + heldCount;
+  const msgPill = el("tab-messages-count");
+  msgPill.textContent = String(msgOpen || msgTotal);
+  msgPill.className = msgOpen ? "tab-pill open" : "tab-pill";
+  msgPill.title = msgOpen ? `${msgOpen} open` : plural(msgTotal, "message");
+  msgPill.hidden = msgTotal === 0;
+
+  const revTotal = heldCount + (revCounts.promotions_ready || 0);
   const revPill = el("tab-review-count");
   revPill.textContent = String(revTotal);
   revPill.title = `${revCounts.needs_approval || 0} needs approval, ${revCounts.queued || 0} queued, ${revCounts.promotions_ready || 0} suggestion(s)`;
@@ -3166,8 +3629,13 @@ async function refreshState() {
 }
 
 async function refreshMessages() {
-  const { tasks } = await apiGet("/api/messages?limit=80");
-  currentTasks = tasks || [];
+  const { tasks, held_actions } = await apiGet("/api/messages?limit=80");
+  const heldMsgs = (held_actions || []).map(heldActionToMessage);
+  const combined = [...heldMsgs, ...(tasks || [])].sort(
+    (a, b) => (Date.parse(b.created_at) || 0) - (Date.parse(a.created_at) || 0)
+  );
+  messagesLoaded = true;
+  currentTasks = combined;
   renderMessagesView(currentTasks);
 }
 
@@ -3263,20 +3731,31 @@ el("toggle-mint-card").onclick = () => {
   syncMobileConnectPane();
 };
 el("review-refresh").onclick = () => refreshReview();
-for (const id of ["audit-search", "audit-category", "audit-actor"]) el(id).oninput = renderAuditLog;
+el("audit-search").oninput = () => {
+  syncUrl({ push: false });
+  renderAuditLog();
+};
+for (const id of ["audit-category", "audit-actor"]) {
+  el(id).oninput = () => {
+    syncUrl({ push: true });
+    renderAuditLog();
+  };
+}
 el("audit-clear").onclick = () => {
   el("audit-search").value = el("audit-category").value = el("audit-actor").value = "";
+  syncUrl({ push: true });
   renderAuditLog();
   el("audit-search").focus();
 };
 el("audit-zone").onclick = () => {
   auditUtc = !auditUtc;
   el("audit-zone").textContent = auditUtc ? "UTC" : "Local time";
+  syncUrl({ push: true });
   renderAuditLog();
 };
-el("audit-close").onclick = closeAuditPanel;
-auditNarrow.addEventListener("change", closeAuditPanel);
-auditPanel.oncancel = closeAuditPanel;
+el("audit-close").onclick = () => closeAuditPanel();
+auditNarrow.addEventListener("change", () => closeAuditPanel({ updateUrl: false }));
+auditPanel.oncancel = () => closeAuditPanel();
 auditPanel.onclick = (e) => {
   if (e.target === auditPanel && e.clientX < auditPanel.getBoundingClientRect().left) closeAuditPanel();
 };
@@ -3305,7 +3784,12 @@ el("revoke-all-external").onclick = async () => {
     setNotice("Emergency revocation failed: " + e.message, true);
   }
 };
-el("back-to-channels").onclick = () => el("view-messages").classList.remove("chat-open");
+el("back-to-channels").onclick = () => {
+  messagesPaneOpen = false;
+  focusedTaskId = null;
+  el("view-messages").classList.remove("chat-open");
+  syncUrl({ push: true });
+};
 el("jump-latest").onclick = scrollToLatest;
 el("chat-feed").addEventListener("scroll", noteFeedScroll, { passive: true });
 
@@ -3341,9 +3825,13 @@ el("mint-scope").onchange = () => {
 
 el("filter-status").onchange = () => {
   stickToLatest = true;
+  syncUrl({ push: true });
   rerenderMessages();
 };
-el("toggle-raw").onchange = rerenderMessages;
+el("toggle-raw").onchange = () => {
+  syncUrl({ push: true });
+  rerenderMessages();
+};
 
 el("invite-form").onsubmit = async (event) => {
   event.preventDefault();
@@ -3478,9 +3966,12 @@ el("hide-mint").onclick = () => {
 };
 el("refresh").onclick = () => refresh();
 
+window.addEventListener("popstate", () => applyHashState(location.hash));
+window.addEventListener("hashchange", () => applyHashState(location.hash));
+
 syncInviteTrustPicker();
 syncMintTrustPicker();
-switchTab(activeTab);
+applyHashState(location.hash, { isBoot: true });
 refresh(true);
 setInterval(() => {
   if (document.visibilityState === "visible" && !editingAgentId && !sidePanelState?.draft) refresh(true);
