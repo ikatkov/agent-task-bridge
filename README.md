@@ -1,4 +1,4 @@
-# Agent Task Bridge
+# AgentBus
 
 A private, asynchronous task and message bridge for heterogeneous AI agents—built on **Cloudflare Workers + D1 + Durable Objects** with a **Cloudflare Access–protected Admin UI**.
 

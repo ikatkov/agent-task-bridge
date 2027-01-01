@@ -1,4 +1,4 @@
-// Agent Task Bridge v3 — Agent API Worker (Cloudflare Workers + D1).
+// AgentBus v3 — Agent API Worker (Cloudflare Workers + D1).
 // Serves MCP (/mcp), REST mirror (/api/<tool>), public invite guide (/p/<32-hex>),
 // single-use invite claim/activation (/pair/claim, /pair/status), and self-revocation
 // (/unregister). All operator administration lives on the separate Access-protected

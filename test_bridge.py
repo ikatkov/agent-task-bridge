@@ -1,4 +1,4 @@
-"""End-to-end black-box tests for Agent Task Bridge v3 (API Worker + Admin Worker + local D1)."""
+"""End-to-end black-box tests for AgentBus v3 (API Worker + Admin Worker + local D1)."""
 import http.client
 import json
 import os
@@ -260,7 +260,7 @@ def test_access_denial_and_csrf():
         # Valid owner: check security headers, CSRF, method restrictions, and no /admin or /register on API Worker.
         with start_stack(Path(td)) as (h, _):
             code, hdrs, html = h.admin_get("/")
-            assert code == 200 and "Agent Task Bridge" in html
+            assert code == 200 and "AgentBus" in html
             assert "default-src 'self'" in hdrs.get("Content-Security-Policy", "")
             assert hdrs.get("Cross-Origin-Resource-Policy") == "same-origin"
             assert hdrs.get("Cross-Origin-Opener-Policy") == "same-origin"
@@ -352,7 +352,7 @@ def test_core_lifecycle_and_uuid_identity():
 
             for ident in (inv["id"], secrets.token_hex(16)):
                 code, hdrs, body = http_req(h.api_base + "/p/" + ident)
-                assert code == 200 and "Agent Task Bridge | Private invitation" in body
+                assert code == 200 and "AgentBus | Private invitation" in body
                 assert hdrs.get("Cache-Control") == "no-store"
                 assert hdrs.get("Referrer-Policy") == "no-referrer"
 

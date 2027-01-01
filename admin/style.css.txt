@@ -1,4 +1,4 @@
-/* Agent Task Bridge admin.
+/* AgentBus admin.
    One idea carries the design: every exchange is a span between two agents. The rail joining an
    ask to its reply is solid once answered, dashed while the work is still in the air. */
 :root {

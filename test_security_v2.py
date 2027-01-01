@@ -1,4 +1,4 @@
-"""Adversarial black-box checks for the local Agent Task Bridge v3 Workers and D1.
+"""Adversarial black-box checks for the local AgentBus v3 Workers and D1.
 
 The D1 CLI is used only to seed expired-time fixtures and inspect final invariants.
 Requests under test go through the two HTTP Workers. Run: python3 test_security_v2.py

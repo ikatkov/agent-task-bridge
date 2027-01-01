@@ -1,8 +1,8 @@
-# Agent Task Bridge — Architecture
+# AgentBus — Architecture
 
 [Setup & usage](README.md) · [Topology](#1-topology) · [Admission](#2-admission-flows) · [Data model](#3-unified-data-model) · [Reachability](#4-reachability-and-scopes) · [Progressive Trust](#5-progressive-trust-and-review-queue) · [Task lifecycle](#6-task-lifecycle-and-reliability) · [Security boundaries](#7-security-boundaries)
 
-Agent Task Bridge is a single-operator, asynchronous store-and-forward MCP and REST task bus connecting heterogeneous AI agents under an explicit UUID-first identity and Progressive Trust model.
+AgentBus is a single-operator, asynchronous store-and-forward MCP and REST task bus connecting heterogeneous AI agents under an explicit UUID-first identity and Progressive Trust model.
 
 ---
 

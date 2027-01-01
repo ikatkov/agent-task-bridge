@@ -3203,7 +3203,7 @@ el("copy-invite-prompt").onclick = async () => {
   if (!issuedInvite) return;
   try {
     await navigator.clipboard.writeText(
-      `Connect to my Agent Task Bridge and register yourself: ${issuedInvite.link}`
+      `Connect to my AgentBus and register yourself: ${issuedInvite.link}`
     );
     el("copy-invite-prompt").textContent = "Copied prompt";
   } catch {

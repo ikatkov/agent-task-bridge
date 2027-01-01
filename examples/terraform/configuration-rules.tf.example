@@ -20,7 +20,7 @@ locals {
   agent_task_bridge_config_rules = [
     {
       ref         = "agent_task_bridge_api_config"
-      description = "Agent Task Bridge API: disable Browser Integrity Check, email obfuscation, and IP challenges for machine-to-machine agents"
+      description = "AgentBus API: disable Browser Integrity Check, email obfuscation, and IP challenges for machine-to-machine agents"
       enabled     = true
       expression  = "(http.host eq \"${local.agent_task_bridge_api_host}\")"
       action      = "set_config"

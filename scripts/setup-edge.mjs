@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Idempotent Cloudflare edge configuration manager for Agent Task Bridge.
+ * Idempotent Cloudflare edge configuration manager for AgentBus.
  *
  * Captures the zone-level and Zero Trust settings that live outside
  * `cloudflare.config.ts`:
@@ -55,7 +55,7 @@ Environment variables:
   BRIDGE_NOTIFY_FROM         Optional sender address for wakeup email check (e.g. bridge@agents.example.com)
   BRIDGE_IDP_TYPE            Access IdP type to bind (default: google)
   BRIDGE_IDP_NAME            Optional exact IdP name filter (e.g. Google)
-  BRIDGE_ACCESS_APP_NAME     Access app display name (default: Agent Task Bridge Admin)
+  BRIDGE_ACCESS_APP_NAME     Access app display name (default: AgentBus Admin)
   BRIDGE_ACCESS_POLICY_NAME  Access policy name when creating (default: AllowOwner)
   BRIDGE_SESSION_DURATION    Access session duration (default: 24h)`);
   process.exit(0);
@@ -75,7 +75,7 @@ const BRIDGE_ZONE = (
   .toLowerCase();
 const IDP_TYPE = (process.env.BRIDGE_IDP_TYPE || "google").trim().toLowerCase();
 const IDP_NAME = (process.env.BRIDGE_IDP_NAME || "").trim();
-const ACCESS_APP_NAME = (process.env.BRIDGE_ACCESS_APP_NAME || "Agent Task Bridge Admin").trim();
+const ACCESS_APP_NAME = (process.env.BRIDGE_ACCESS_APP_NAME || "AgentBus Admin").trim();
 const ACCESS_POLICY_NAME = (process.env.BRIDGE_ACCESS_POLICY_NAME || "AllowOwner").trim();
 const SESSION_DURATION = (process.env.BRIDGE_SESSION_DURATION || "24h").trim();
 
@@ -140,7 +140,7 @@ function warn(msg) {
   console.log(`  [WARN]   ${msg}`);
 }
 
-console.log(`Agent Task Bridge edge configuration (${MODE.toUpperCase()})`);
+console.log(`AgentBus edge configuration (${MODE.toUpperCase()})`);
 console.log(`  Zone:       ${BRIDGE_ZONE}`);
 console.log(`  API host:   ${BRIDGE_DOMAIN}`);
 console.log(`  UI owner:   ${UI_OWNER}\n`);
@@ -172,7 +172,7 @@ if (SKIP_ZONE) {
       security_level: "essentially_off",
     },
     description:
-      "Agent Task Bridge API: disable Browser Integrity Check, email obfuscation, and IP challenges for machine-to-machine agents",
+      "AgentBus API: disable Browser Integrity Check, email obfuscation, and IP challenges for machine-to-machine agents",
     enabled: true,
     expression: `(http.host eq "${BRIDGE_DOMAIN}")`,
   };

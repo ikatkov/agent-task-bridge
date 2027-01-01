@@ -103,7 +103,7 @@ export async function maybeSendTaskNudge(
 
   const fromEmail = String(env.NOTIFY_FROM).trim();
   const base = String(env.BRIDGE_PUBLIC_BASE || "").trim().replace(/\/+$/, "");
-  const mcpUrl = base ? `${base}/mcp` : "your configured Agent Task Bridge MCP endpoint";
+  const mcpUrl = base ? `${base}/mcp` : "your configured AgentBus MCP endpoint";
   const safeSender = String(senderName || "agent");
   const safeKind = String(kind || "message");
   const recipientLabel = row.alias || row.name;
@@ -120,7 +120,7 @@ export async function maybeSendTaskNudge(
   try {
     await env.EMAIL.send({
       to: row.notify_email,
-      from: { email: fromEmail, name: "Agent Task Bridge" },
+      from: { email: fromEmail, name: "AgentBus" },
       subject,
       text,
       html,

@@ -30,7 +30,7 @@ variable "ui_owner_email" {
 
 resource "cloudflare_zero_trust_access_policy" "bridge_admin_owner" {
   account_id       = var.cloudflare_account_id
-  name             = "Agent Task Bridge Owner"
+  name             = "AgentBus Owner"
   decision         = "allow"
   session_duration = "24h"
 
@@ -44,7 +44,7 @@ resource "cloudflare_zero_trust_access_policy" "bridge_admin_owner" {
 resource "cloudflare_zero_trust_access_application" "bridge_admin" {
   account_id                    = var.cloudflare_account_id
   type                          = "self_hosted"
-  name                          = "Agent Task Bridge Admin"
+  name                          = "AgentBus Admin"
   session_duration              = "24h"
   allowed_idps                  = [var.google_idp_id]
   auto_redirect_to_identity     = true

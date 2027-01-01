@@ -158,7 +158,7 @@ export function createBridgeAdapter(
   const deferredVerification = options?.deferredVerification ?? true
   return {
     tool: 'bridge.post_task',
-    description: 'Post a 1-to-1 task message from one agent to a reachable peer on Agent Task Bridge.',
+    description: 'Post a 1-to-1 task message from one agent to a reachable peer on AgentBus.',
     inputSchema: {
       type: 'object',
       required: ['to', 'kind'],

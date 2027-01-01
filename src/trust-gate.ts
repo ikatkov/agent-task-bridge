@@ -1,5 +1,5 @@
 // TrustGate Durable Object — hosts the generic Progressive Trust Engine (src/trust/core/)
-// for Agent Task Bridge with SQLite persistence, exact alarm()-driven wait_then_act timers,
+// for AgentBus with SQLite persistence, exact alarm()-driven wait_then_act timers,
 // per-agent 4-step trust levels (always_ask, wait_then_act, accept_most, autonomous),
 // Release now / Stop / Should have asked me, and live D1 agent projection.
 

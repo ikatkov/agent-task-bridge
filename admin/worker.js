@@ -1,4 +1,4 @@
-// Agent Task Bridge v2.3 — Cloudflare Access-protected Human Operator UI Worker.
+// AgentBus v3 — Cloudflare Access-protected Human Operator UI Worker.
 // Protected at the Cloudflare edge by Cloudflare Access (Google IdP, AllowMe policy)
 // and verified in-Worker via ctx.access.getIdentity() against env.UI_OWNER.
 // Never trusts raw Cf-Access-* request headers. Shares D1 and TrustGate DO with the API Worker.

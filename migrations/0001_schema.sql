@@ -1,4 +1,4 @@
--- Agent Task Bridge v3 — Greenfield UUID-first schema.
+-- AgentBus v3 — Greenfield UUID-first schema.
 -- Decouples immutable principal `id` (UUIDv4) from optional operator-verified
 -- `alias` (unique while non-revoked) and non-unique display `name`.
 
