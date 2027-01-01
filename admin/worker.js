@@ -471,12 +471,20 @@ export default {
 
         case "/api/nudge-task": {
           if (!trustGate) return reject(503, "trust_gate_unavailable");
-          const { id } = body;
-          if (Object.keys(body).length !== 1 || !isValidTaskId(id) || isValidActionId(id)) {
+          const { id, target = "recipient" } = body;
+          const allowedKeys = Object.keys(body).every((k) => k === "id" || k === "target");
+          if (
+            !allowedKeys ||
+            !isValidTaskId(id) ||
+            isValidActionId(id) ||
+            (target !== "recipient" && target !== "sender")
+          ) {
             return reject(400, "invalid_request");
           }
-          const res = await trustGate.nudgeTask(id);
-          if (!res.ok && res.status === "task_not_pending") return reject(409, "task_not_pending");
+          const res = await trustGate.nudgeTask(id, target);
+          if (!res.ok && (res.status === "task_not_pending" || res.status === "task_not_completed" || res.status === "task_not_found")) {
+            return reject(409, res.status);
+          }
           return json(res, 200);
         }
 

@@ -1171,37 +1171,75 @@ function formatPatternLabel(patternKey, patternFields = null) {
   return raw || "—";
 }
 
-function makeNudgeBadge(t) {
-  const s = t.nudge_status;
+function makeNudgeBadgeFor(status, at, { prefix = "Wakeup", who = "Recipient" } = {}) {
+  const s = status;
   if (!s) return null;
   if (s === "sent") {
-    const when = t.nudge_at ? ` · ${fmtShortTime(new Date(t.nudge_at * 1000).toISOString())}` : "";
-    const b = badge(`Wakeup emailed${when}`, "done");
-    b.title = t.nudge_at ? `Wakeup email sent at ${fmtTime(t.nudge_at)}` : "Wakeup email sent";
+    const when = at ? ` · ${fmtShortTime(new Date(at * 1000).toISOString())}` : "";
+    const b = badge(`${prefix} emailed${when}`, "done");
+    b.title = at ? `${prefix} email sent at ${fmtTime(at)}` : `${prefix} email sent`;
     return b;
   }
   if (s.startsWith("failed:")) {
     const errCode = s.slice(7) || "error";
-    const b = badge(`Wakeup email failed (${errCode})`, "warn");
+    const b = badge(`${prefix} email failed (${errCode})`, "warn");
     b.title = `Email delivery error: ${errCode}`;
     return b;
   }
   if (s === "cooldown") {
-    const b = badge("Wakeup skipped (cooldown)", "cancelled");
+    const b = badge(`${prefix} skipped (cooldown)`, "cancelled");
     b.title = "Another wakeup ping was already sent to this agent within the last 60 seconds";
     return b;
   }
   if (s === "no_email") {
     const b = badge("No wakeup email", "cancelled");
-    b.title = "Recipient has no wakeup email configured";
+    b.title = `${who} has no wakeup email configured`;
     return b;
   }
   if (s === "scheduled") {
-    const b = badge("Wakeup skipped (scheduled)", "cancelled");
+    const b = badge(`${prefix} skipped (scheduled)`, "cancelled");
     b.title = "Future not_before task — wakeup email is not sent early";
     return b;
   }
   return null;
+}
+
+function makeNudgeBadge(t) {
+  return makeNudgeBadgeFor(t.nudge_status, t.nudge_at, { prefix: "Wakeup", who: "Recipient" });
+}
+
+function makeReplyNudgeFooter(t) {
+  if (t.is_held || (t.status !== "done" && t.status !== "failed")) return null;
+  const replyBadge = makeNudgeBadgeFor(t.reply_nudge_status, t.reply_nudge_at, {
+    prefix: "Reply wakeup",
+    who: "Sender",
+  });
+  const canNudgeSender = !t.sender_retired;
+  if (!replyBadge && !canNudgeSender) return null;
+
+  const foot = make("div", "msg-trust-foot");
+  if (replyBadge) foot.append(replyBadge);
+  if (canNudgeSender) {
+    const btnLabel = replyBadge ? "Re-send reply wakeup email" : "Send reply wakeup email";
+    const btn = makeButton("text-link-btn", btnLabel, async () => {
+      btn.disabled = true;
+      try {
+        const res = await apiPost("/api/nudge-task", { id: t.id, target: "sender" });
+        setNotice(
+          res.ok
+            ? `Reply wakeup email sent to ${t.sender}.`
+            : `Reply wakeup email not sent (${res.status}).`,
+          !res.ok
+        );
+        await refresh();
+      } catch (e) {
+        setNotice("Reply wakeup email failed: " + e.message, true);
+        btn.disabled = false;
+      }
+    });
+    foot.append(btn);
+  }
+  return foot;
 }
 
 function populateTargetSelect(selectEl, receivers) {
@@ -1687,6 +1725,8 @@ function makeReplyRow(t, showRaw) {
   if (t.attempts > 1) head.append(badge(`attempt ${t.attempts}/${t.max_attempts}`));
   body.append(head);
   appendContent(body, t.id + ":reply", t.result, RESULT_KEYS, "Full result", showRaw, t.id, Boolean(t.result_truncated));
+  const replyFoot = makeReplyNudgeFooter(t);
+  if (replyFoot) body.append(replyFoot);
   row.append(makeAvatar(t.recipient, "small"), body);
   return row;
 }
@@ -1903,6 +1943,8 @@ function renderMessagesView(tasks) {
       t.trust_approved_by || null,
       t.nudge_status || null,
       t.nudge_at || null,
+      t.reply_nudge_status || null,
+      t.reply_nudge_at || null,
       Boolean(t.trust?.can_say_should_have_asked),
       t.trust?.should_have_asked?.toRung || null,
     ]),
@@ -3361,6 +3403,7 @@ function auditSummary(ev) {
   if (ev.event === "agent.email_updated") return d.has_email ? "Email set" : "Email removed";
   if (d.cred_epoch != null) return "Credential version " + d.cred_epoch;
   if (d.count != null) return String(d.count) + " affected";
+  if (ev.event.startsWith("nudge.") && d.replier) return "For reply from " + d.replier;
   if (ev.event.startsWith("nudge.") && d.sender) return "For task from " + d.sender;
   if (d.scope || d.to_scope) return [scope(d.scope || d.to_scope), level(d.trust_level || d.to_trust_level)].filter(Boolean).join(" · ");
   return d.reason || d.error || d.kind || d.state || d.status || "—";

@@ -568,7 +568,18 @@ def test_core_lifecycle_and_uuid_identity():
             )
             assert dot_act["alias"] == "dot" and dot_act["notify_email"] == "dot.agent@example.com", dot_act
             assert dot_act["endpoints"]["mcp"].endswith("/mcp") and dot_act["endpoints"]["unregister"].endswith("/unregister")
-            assert dot_act["notifications"]["subject_prefix"] == "[bridge] new task from ", dot_act
+            assert dot_act["notifications"]["subject_prefix"] == "[bridge] ", dot_act
+            assert dot_act["notifications"]["subjects"]["reply"] == "[bridge] reply from <recipient>", dot_act
+
+            # Completed task exposes reply_nudge_status and accepts manual reply wakeup nudge.
+            st, _, msg_data = h.admin_get("/api/messages?limit=50")
+            assert st == 200, msg_data
+            done_task = next((t for t in msg_data["tasks"] if t["status"] == "done"), None)
+            assert done_task is not None and "reply_nudge_status" in done_task, done_task
+            st, _, nudge_res = h.admin_post("/api/nudge-task", {"id": done_task["id"], "target": "sender"})
+            assert st == 200 and nudge_res["status"] == "unconfigured", (st, nudge_res)
+            st, _, bad_nudge = h.admin_post("/api/nudge-task", {"id": done_task["id"], "target": "invalid"})
+            assert st == 400, (st, bad_nudge)
 
             # find_agents must NEVER leak notify_email!
             found, is_err = h.mcp_call(codex_token, "find_agents", query="dot")

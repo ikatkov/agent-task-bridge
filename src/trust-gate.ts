@@ -29,7 +29,7 @@ import {
   resolveRecipientByRef,
   syncAgentTrustInDb,
 } from "./db.js";
-import { maybeSendTaskNudge } from "./notify.js";
+import { maybeSendReplyNudge, maybeSendTaskNudge } from "./notify.js";
 import { LIMITS, TRUST_WINDOWS } from "./validation.js";
 
 interface TrustGateEnv {
@@ -969,20 +969,41 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
     await this.syncAlarm();
   }
 
-  async nudgeTask(taskId: string): Promise<{ ok: boolean; status: string; at?: number }> {
+  async nudgeTask(
+    taskId: string,
+    target: "recipient" | "sender" = "recipient"
+  ): Promise<{ ok: boolean; status: string; at?: number }> {
     const row = await this.env.DB.prepare(
-      `SELECT id, recipient_id, sender_name, kind, status
+      `SELECT id, sender_id, recipient_id, sender_name, recipient_name, kind, status
        FROM tasks WHERE id = ?1`
     )
       .bind(taskId)
       .first<{
         id: string;
+        sender_id: string;
         recipient_id: string;
         sender_name: string;
+        recipient_name: string;
         kind: string;
         status: string;
       }>();
-    if (!row || row.status !== "pending") {
+    if (!row) {
+      return { ok: false, status: "task_not_found" };
+    }
+    if (target === "sender") {
+      if (row.status !== "done" && row.status !== "failed") {
+        return { ok: false, status: "task_not_completed" };
+      }
+      return maybeSendReplyNudge(this.env, this.env.DB, {
+        taskId: row.id,
+        senderId: row.sender_id,
+        recipientName: row.recipient_name,
+        kind: row.kind,
+        taskStatus: row.status,
+        force: true,
+      });
+    }
+    if (row.status !== "pending") {
       return { ok: false, status: "task_not_pending" };
     }
     return maybeSendTaskNudge(this.env, this.env.DB, {

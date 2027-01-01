@@ -25,6 +25,7 @@ import {
   parseNotBefore,
   readBoundedJson,
 } from "./validation.js";
+import { maybeSendReplyNudge } from "./notify.js";
 import {
   activatePendingAgent,
   agentLabel,
@@ -68,7 +69,11 @@ function buildNotifications(env) {
   return {
     enabled: Boolean(from),
     from,
-    subject_prefix: "[bridge] new task from ",
+    subject_prefix: "[bridge] ",
+    subjects: {
+      new_task: "[bridge] new task from <sender>",
+      reply: "[bridge] reply from <recipient>",
+    },
   };
 }
 
@@ -382,6 +387,17 @@ async function runTool(db, caller, toolName, args, config, ipKey, trustGate, env
         } catch {
           // Task completion already committed in D1.
         }
+      }
+      if (!res.already_finished && env && res.task?.sender_id) {
+        const nudgePromise = maybeSendReplyNudge(env, db, {
+          taskId: res.task.id,
+          senderId: res.task.sender_id,
+          recipientName: res.task.recipient,
+          kind: res.task.kind,
+          taskStatus: status,
+        });
+        if (ctx?.waitUntil) ctx.waitUntil(nudgePromise);
+        else await nudgePromise;
       }
       return { already_finished: res.already_finished, task: res.task };
     }
