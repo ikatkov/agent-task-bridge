@@ -8,11 +8,12 @@ import type {
   VerifyResult,
 } from './core/types.ts'
 
-export type BridgeEnrollment = 'invite' | 'mint' | 'register'
+export type BridgeEnrollment = 'invite' | 'mint'
 export type BridgeScope = 'send' | 'receive' | 'exchange'
 
 export interface BridgeAgentRecord {
   id: string
+  alias?: string | null
   name: string
   scope: BridgeScope
   targetAgentId?: string | null
@@ -21,6 +22,12 @@ export interface BridgeAgentRecord {
   expiresAt?: number | null
   trustLevel?: Rung
   trustWindowSeconds?: number
+}
+
+export function bridgeAgentLabel(a: Pick<BridgeAgentRecord, 'id' | 'alias' | 'name'>): string {
+  if (a.alias) return a.alias
+  const id8 = typeof a.id === 'string' && a.id.length >= 8 ? a.id.slice(0, 8) : ''
+  return id8 ? `${a.name} (${id8})` : a.name
 }
 
 export interface BridgeTaskRecord {
@@ -43,7 +50,7 @@ export interface BridgeTaskRecord {
 
 export interface BridgeBackend {
   getAgentById(id: string): Promise<BridgeAgentRecord | undefined> | BridgeAgentRecord | undefined
-  getAgentByName(name: string): Promise<BridgeAgentRecord | undefined> | BridgeAgentRecord | undefined
+  resolveRecipient(ref: string): Promise<BridgeAgentRecord | undefined> | BridgeAgentRecord | undefined
   enqueueTask(input: {
     sender: BridgeAgentRecord
     recipient: BridgeAgentRecord
@@ -92,10 +99,12 @@ export class InMemoryBridgeBackend implements BridgeBackend {
     return a ? { ...a } : undefined
   }
 
-  getAgentByName(name: string): BridgeAgentRecord | undefined {
-    const lower = name.toLowerCase()
+  resolveRecipient(ref: string): BridgeAgentRecord | undefined {
+    const clean = ref.trim().toLowerCase()
+    const byId = this.agentsById.get(clean)
+    if (byId) return { ...byId }
     for (const a of this.agentsById.values()) {
-      if (a.name.toLowerCase() === lower) return { ...a }
+      if (a.state !== 'revoked' && a.alias && a.alias.toLowerCase() === clean) return { ...a }
     }
     return undefined
   }
@@ -201,35 +210,39 @@ export function createBridgeAdapter(
         }
       }
 
-      const recipient = await backend.getAgentByName(to)
+      const senderLabel = bridgeAgentLabel(sender)
+      const recipient = await backend.resolveRecipient(to)
       if (!recipient) {
         return {
           facts: { senderId: sender.id, to, kind },
-          summary: `${sender.name} -> ${to} (${kind})`,
+          summary: `${senderLabel} -> ${to} (${kind})`,
           payload: args,
           invalidReason: 'recipient_unavailable',
         }
       }
 
+      const recipientLabel = bridgeAgentLabel(recipient)
       const reachable = isBridgeAgentReachable(sender, recipient, ctx.now)
       const payloadJson = JSON.stringify(payload)
-      const patternKey = `${recipient.name}:${kind}`
+      // Key learned familiarity strictly by immutable recipient UUID so rebinding an alias
+      // to a new agent principal NEVER inherits prior accept_most familiarity.
+      const patternKey = `${recipient.id}:${kind}`
 
       return {
         facts: {
           senderId: sender.id,
-          senderName: sender.name,
+          senderName: senderLabel,
           senderScope: sender.scope,
           senderTrustLevel: sender.trustLevel ?? 'always_ask',
           recipientId: recipient.id,
-          recipientName: recipient.name,
+          recipientName: recipientLabel,
           reachable,
           kind,
           payloadBytes: payloadJson.length,
         },
-        summary: `${sender.name} -> ${recipient.name} [${kind}]`,
+        summary: `${senderLabel} -> ${recipientLabel} [${kind}]`,
         payload: {
-          to: recipient.name,
+          to: recipient.id,
           recipientId: recipient.id,
           kind,
           payload,
@@ -241,10 +254,10 @@ export function createBridgeAdapter(
         preconditions: {
           senderId: sender.id,
           recipientId: recipient.id,
-          recipientName: recipient.name,
+          recipientName: recipientLabel,
         },
         patternKey,
-        patternFields: { recipient: recipient.name, kind },
+        patternFields: { recipient: recipientLabel, recipientId: recipient.id, kind },
         proposalKey: key ? `${sender.id}:${key}` : undefined,
         idempotencyKey: key ? `bridge:${sender.id}:${key}` : undefined,
         dedupKey: key ? `bridge:${sender.id}:${key}` : undefined,

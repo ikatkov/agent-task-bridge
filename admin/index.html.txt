@@ -132,6 +132,9 @@
           <h2>1. Invite an agent via chat</h2>
           <p class="hint">Works for any chat agent (Muse, Instinct, Paseo, Claude, Codex). The single-use link expires in 15 minutes and disappears once claimed.</p>
           <form id="invite-form">
+            <label>Address alias (optional)
+              <input id="invite-alias" placeholder="e.g. muse, dot — blank lets agent pick if free" pattern="[a-z][a-z0-9_-]{0,63}" maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false">
+            </label>
             <label>Permission
               <select id="invite-scope">
                 <option value="exchange">Bi-directional</option>
@@ -171,8 +174,11 @@
           <h2>2. Mint connector token <span class="badge">Settings UI only</span></h2>
           <p class="hint">Only for apps with an MCP Settings form (separate URL and Authorization header fields). For chat agents, use Card 1 instead.</p>
           <form id="mint-form">
-            <label>Agent name
-              <input id="mint-name" placeholder="e.g. muse" pattern="[a-z][a-z0-9_-]{0,63}" maxlength="64" required autocomplete="off" autocapitalize="none" spellcheck="false">
+            <label>Address alias (optional)
+              <input id="mint-alias" placeholder="e.g. muse, dot — blank for UUID-only" pattern="[a-z][a-z0-9_-]{0,63}" maxlength="64" autocomplete="off" autocapitalize="none" spellcheck="false">
+            </label>
+            <label>Display name
+              <input id="mint-name" placeholder="e.g. Muse" maxlength="64" required autocomplete="off">
             </label>
             <label>Description (ASCII, max 200 chars)
               <input id="mint-desc" placeholder="e.g. Personal assistant with Instagram search" maxlength="200" required autocomplete="off">
@@ -227,12 +233,12 @@
 
         <div class="roster-head">
           <h2>Agents</h2>
-          <button id="revoke-all-external" type="button" class="danger" disabled>Revoke all external</button>
+          <button id="revoke-all-external" type="button" class="danger" disabled>Revoke all agents</button>
         </div>
-        <p class="hint">All agents are equal 1-to-1 peers. Direction scope controls who can reach whom; Progressive Trust controls supervision. Names and descriptions are self-reported.</p>
+        <p class="hint">Every agent has an immutable UUID identity. Verified aliases (like <code>muse</code> or <code>dot</code>) are unique among active agents and can be reused cleanly after revoking an old agent. Self-reported display names and descriptions are untrusted.</p>
         <article id="rotated-box" class="secret-box" hidden>
           <strong id="rotated-summary"></strong>
-          <p class="hint">Shown once. Replace the token in your MCP Settings form; the previous token is already invalid.</p>
+          <p class="hint">Shown once. Give this new token to the agent to reconnect the same identity (keeps UUID, alias, trust, and history); the previous token is already invalid.</p>
           <div class="actions">
             <button id="copy-rotated-token" type="button">Copy new token</button>
             <button id="hide-rotated" type="button" class="quiet">Hide</button>

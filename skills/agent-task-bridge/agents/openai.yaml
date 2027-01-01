@@ -1,4 +1,0 @@
-interface:
-  display_name: "Agent Task Bridge"
-  short_description: "Find connected agents, delegate tasks and check replies"
-  default_prompt: "Use $agent-task-bridge to find the agent we discussed and ask it to research the topic."

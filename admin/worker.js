@@ -10,15 +10,18 @@ import favicon from "./favicon.svg.txt";
 import {
   LIMITS,
   isValidActionId,
-  isValidAgentName,
+  isValidAgentId,
+  isValidAlias,
   isValidDescription,
   isValidDigest,
+  isValidDisplayName,
   isValidEnvelopeId,
-  isValidId,
+  isValidInviteId,
   isValidScope,
   isValidTaskId,
   isValidTrustLevel,
   isValidTrustWindow,
+  normalizeAlias,
   normalizeNotifyEmail,
   normalizeTrustSettings,
   readBoundedJson,
@@ -33,7 +36,7 @@ import {
   listAuditLog,
   mintAgent,
   revokeAgent,
-  revokeAllExternalAgents,
+  revokeAllAgents,
   rotateAgentToken,
   updateAgentScope,
 } from "../src/db.js";
@@ -96,7 +99,7 @@ export default {
     }
 
     const actor = { type: "admin", label: email };
-    const trustGate = env.TRUST_GATE ? env.TRUST_GATE.getByName("bridge") : null;
+    const trustGate = env.TRUST_GATE ? env.TRUST_GATE.getByName("bridge-v3") : null;
 
     if (request.method === "GET") {
       try {
@@ -142,7 +145,7 @@ export default {
             const [reviewState, agentsRes] = await Promise.all([
               trustGate.listReviewState(),
               env.DB.prepare(
-                "SELECT id, name, state, scope, enrollment, trust_level, trust_window_seconds, trust_revision FROM agents"
+                "SELECT id, alias, name, state, scope, enrollment, trust_level, trust_window_seconds, trust_revision FROM agents"
               ).all(),
             ]);
             const byId = new Map((agentsRes.results || []).map((a) => [a.id, a]));
@@ -150,7 +153,7 @@ export default {
               const ag = byId.get(e.actor);
               return {
                 ...e,
-                agent_name: ag?.name ?? e.actor.slice(0, 8),
+                agent_name: ag ? ag.alias || ag.name : e.actor.slice(0, 8),
                 agent_state: ag?.state ?? "unknown",
                 agent_enrollment: ag?.enrollment ?? null,
                 window_seconds: ag?.trust_window_seconds ?? 300,
@@ -165,7 +168,7 @@ export default {
           case "/api/trust": {
             if (!trustGate) return reject(503, "trust_gate_unavailable");
             const agentId = searchParams.get("agent_id") || "";
-            if (!isValidId(agentId)) return reject(400, "invalid_agent_id");
+            if (!isValidAgentId(agentId)) return reject(400, "invalid_agent_id");
             const view = await trustGate.getAgentTrustView(agentId);
             if (!view) return reject(404, "agent_not_found");
             return json(view);
@@ -256,16 +259,18 @@ export default {
       switch (pathname) {
         case "/api/invite": {
           const {
+            alias,
             scope,
             target_agent_id = null,
             trust_level,
             trust_window_seconds,
           } = body;
           const allowed = Object.keys(body).every((k) =>
-            ["scope", "target_agent_id", "trust_level", "trust_window_seconds"].includes(k)
+            ["alias", "scope", "target_agent_id", "trust_level", "trust_window_seconds"].includes(k)
           );
-          if (!allowed || !isValidScope(scope)) return reject(400, "invalid_request");
-          if (scope === "send" ? !isValidId(target_agent_id) : target_agent_id !== null) {
+          const aliasNorm = normalizeAlias(alias);
+          if (!allowed || !isValidScope(scope) || !aliasNorm.ok) return reject(400, "invalid_request");
+          if (scope === "send" ? !isValidAgentId(target_agent_id) : target_agent_id !== null) {
             return reject(400, "invalid_request");
           }
           const trust = normalizeTrustSettings({ trust_level, trust_window_seconds });
@@ -273,6 +278,7 @@ export default {
           const created = await createInvite(
             env.DB,
             {
+              alias: aliasNorm.alias,
               scope,
               targetAgentId: target_agent_id,
               trustLevel: trust.trustLevel,
@@ -284,6 +290,7 @@ export default {
           return json(
             {
               id: created.id,
+              alias: created.alias ?? null,
               scope: created.scope,
               target_agent_id: created.target_agent_id,
               trust_level: created.trust_level,
@@ -297,6 +304,7 @@ export default {
 
         case "/api/mint": {
           const {
+            alias,
             name,
             description,
             scope,
@@ -308,6 +316,7 @@ export default {
           } = body;
           const allowed = Object.keys(body).every((k) =>
             [
+              "alias",
               "name",
               "description",
               "scope",
@@ -318,17 +327,24 @@ export default {
               "notify_email",
             ].includes(k)
           );
+          const hasAliasKey = Object.prototype.hasOwnProperty.call(body, "alias");
+          const aliasNorm = hasAliasKey
+            ? normalizeAlias(alias)
+            : typeof name === "string" && isValidAlias(name.trim().toLowerCase())
+            ? { ok: true, alias: name.trim().toLowerCase() }
+            : { ok: true, alias: null };
           const emailNorm = normalizeNotifyEmail(notify_email);
           if (
             !allowed ||
-            !isValidAgentName(name) ||
+            !isValidDisplayName(name) ||
             !isValidDescription(description) ||
             !isValidScope(scope) ||
+            !aliasNorm.ok ||
             !emailNorm.ok
           ) {
             return reject(400, "invalid_request");
           }
-          if (scope === "send" ? !isValidId(target_agent_id) : target_agent_id !== null) {
+          if (scope === "send" ? !isValidAgentId(target_agent_id) : target_agent_id !== null) {
             return reject(400, "invalid_request");
           }
           const trust = normalizeTrustSettings({ trust_level, trust_window_seconds });
@@ -343,7 +359,8 @@ export default {
           const created = await mintAgent(
             env.DB,
             {
-              name,
+              alias: aliasNorm.alias,
+              name: name.trim(),
               description: description.trim(),
               scope,
               targetAgentId: target_agent_id,
@@ -358,6 +375,7 @@ export default {
           return json(
             {
               id: created.id,
+              alias: created.alias ?? null,
               name: created.name,
               description: created.description,
               scope: created.scope,
@@ -365,6 +383,7 @@ export default {
               trust_level: created.trust_level,
               trust_window_seconds: created.trust_window_seconds,
               notify_email: created.notify_email ?? null,
+              cred_epoch: created.cred_epoch ?? 1,
               expires_at: created.expires_at,
               mcp_url: base + "/mcp",
               token: created.token,
@@ -375,14 +394,16 @@ export default {
 
         case "/api/rotate-token": {
           const { id } = body;
-          if (Object.keys(body).length !== 1 || !isValidId(id)) return reject(400, "invalid_request");
+          if (Object.keys(body).length !== 1 || !isValidAgentId(id)) return reject(400, "invalid_request");
           const rotated = await rotateAgentToken(env.DB, id, actor);
           if (!rotated) return reject(409, "rotate_unavailable");
           return json(
             {
               id: rotated.id,
+              alias: rotated.alias ?? null,
               name: rotated.name,
               scope: rotated.scope,
+              cred_epoch: rotated.cred_epoch,
               expires_at: rotated.expires_at,
               mcp_url: base + "/mcp",
               token: rotated.token,
@@ -393,7 +414,7 @@ export default {
 
         case "/api/revoke": {
           const { id } = body;
-          if (Object.keys(body).length !== 1 || !isValidId(id)) return reject(400, "invalid_request");
+          if (Object.keys(body).length !== 1 || !isValidAgentId(id)) return reject(400, "invalid_request");
           const revoked = await revokeAgent(env.DB, id, actor);
           if (!revoked) return reject(409, "not_revocable");
           if (trustGate) {
@@ -406,9 +427,10 @@ export default {
           return json(revoked, 200);
         }
 
+        case "/api/revoke-all":
         case "/api/revoke-all-external": {
           if (Object.keys(body).length !== 0) return reject(400, "invalid_request");
-          const summary = await revokeAllExternalAgents(env.DB, actor);
+          const summary = await revokeAllAgents(env.DB, actor);
           if (trustGate && Array.isArray(summary.revoked_ids)) {
             for (const revokedId of summary.revoked_ids) {
               try {
@@ -426,7 +448,7 @@ export default {
 
         case "/api/cancel-invite": {
           const { id } = body;
-          if (Object.keys(body).length !== 1 || !isValidId(id)) return reject(400, "invalid_request");
+          if (Object.keys(body).length !== 1 || !isValidInviteId(id)) return reject(400, "invalid_request");
           const cancelled = await cancelInvite(env.DB, id, actor);
           if (!cancelled) return reject(409, "invite_not_found");
           return json({ id: cancelled.id, state: "cancelled" }, 200);
@@ -447,15 +469,20 @@ export default {
             target_agent_id = null,
             trust_level,
             trust_window_seconds,
+            alias,
             notify_email,
           } = body;
           const allowed = Object.keys(body).every((k) =>
-            ["id", "scope", "target_agent_id", "trust_level", "trust_window_seconds", "notify_email"].includes(k)
+            ["id", "scope", "target_agent_id", "trust_level", "trust_window_seconds", "alias", "notify_email"].includes(k)
           );
+          const hasAliasKey = Object.prototype.hasOwnProperty.call(body, "alias");
+          const aliasNorm = hasAliasKey ? normalizeAlias(alias) : { ok: true, alias: undefined };
           const hasEmailKey = Object.prototype.hasOwnProperty.call(body, "notify_email");
           const emailNorm = hasEmailKey ? normalizeNotifyEmail(notify_email) : { ok: true, email: undefined };
-          if (!allowed || !isValidId(id) || !isValidScope(scope) || !emailNorm.ok) return reject(400, "invalid_request");
-          if (scope === "send" ? !isValidId(target_agent_id) || target_agent_id === id : target_agent_id !== null) {
+          if (!allowed || !isValidAgentId(id) || !isValidScope(scope) || !aliasNorm.ok || !emailNorm.ok) {
+            return reject(400, "invalid_request");
+          }
+          if (scope === "send" ? !isValidAgentId(target_agent_id) || target_agent_id === id : target_agent_id !== null) {
             return reject(400, "invalid_request");
           }
           let trustLevel = null;
@@ -486,6 +513,7 @@ export default {
               targetAgentId: target_agent_id,
               trustLevel,
               trustWindowSeconds,
+              alias: hasAliasKey ? aliasNorm.alias : undefined,
               notifyEmail: hasEmailKey ? emailNorm.email : undefined,
             },
             actor
@@ -523,7 +551,7 @@ export default {
               "related_action_id",
             ].includes(k)
           );
-          if (!allowed || !isValidId(agent_id) || !isValidTrustLevel(trust_level)) {
+          if (!allowed || !isValidAgentId(agent_id) || !isValidTrustLevel(trust_level)) {
             return reject(400, "invalid_request");
           }
           if (trust_window_seconds !== undefined && !isValidTrustWindow(trust_window_seconds)) {

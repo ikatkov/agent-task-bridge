@@ -1,6 +1,5 @@
-"""End-to-end black-box tests for Progressive Trust (4-step ladder, TrustGate DO, Review Queue)."""
+"""End-to-end black-box tests for Progressive Trust v3 (4-step ladder, UUID-keyed familiarity, TrustGate DO)."""
 import json
-import secrets
 import tempfile
 import time
 from pathlib import Path
@@ -30,9 +29,7 @@ def start_trust_stack(
     def _cm():
         stage_project(root)
         persist = root / ".state"
-        reg = secrets.token_hex(32)
         (root / ".dev.vars").write_text(
-            f"REGISTRATION_TOKEN={reg}\n"
             f"UI_OWNER={OWNER_EMAIL}\n"
             f"LEASE_SECONDS=5\n"
             f"MAX_ATTEMPTS=2\n"
@@ -103,7 +100,7 @@ def start_trust_stack(
                 else:
                     raise RuntimeError("admin worker not ready")
 
-                yield BridgeHarness(api_base, admin_base, reg), persist
+                yield BridgeHarness(api_base, admin_base), persist
             except Exception:
                 api_log.seek(0)
                 admin_log.seek(0)
@@ -138,39 +135,25 @@ def run_tests():
                 assert marker in html, marker
             assert "require-trusted-types-for 'script'" in hdrs.get("Content-Security-Policy", "")
 
-            # 1. Register two equal peer agents (all agents are equal 1-to-1 peers).
-            st, _, peer1 = h.api_post(
-                "/register",
-                {"name": "peer-alpha", "description": "Primary peer agent"},
-                token=h.reg_token,
-            )
-            assert st == 201, (st, peer1)
-            peer1_tok = peer1["token"]
+            # 1. Mint two equal peer agents with aliases.
+            peer1 = h.mint("peer-alpha", "Primary peer agent", scope="exchange", alias="peer-alpha")
+            peer1_id, peer1_tok = peer1["id"], peer1["token"]
 
-            peer2 = h.mint("peer-beta", "Second peer agent", scope="exchange")
-            peer2_tok = peer2["token"]
+            peer2 = h.mint("peer-beta", "Second peer agent", scope="exchange", alias="peer-beta")
+            peer2_id, peer2_tok = peer2["id"], peer2["token"]
 
             # 2. Invite an agent starting at Step 1: Always ask (5 min default wait window).
-            st, _, inv_data = h.admin_post(
-                "/api/invite",
-                {
-                    "scope": "exchange",
-                    "target_agent_id": None,
-                    "trust_level": "always_ask",
-                    "trust_window_seconds": 300,
-                },
-            )
-            assert st == 201 and inv_data["trust_level"] == "always_ask" and inv_data["trust_window_seconds"] == 300, (st, inv_data)
-            inv_id, inv_secret = inv_data["link"].split("/p/")[1].split("#")
-            ext_id, ext_tok = h.claim_and_activate(
-                {"id": inv_id, "secret": inv_secret},
+            inv = h.invite("exchange", alias="untrusted_muse", trust_level="always_ask", trust_window_seconds=300)
+            ext_id, ext_tok, ext_act = h.claim_and_activate(
+                inv,
                 "untrusted_muse",
                 "Supervised peer connected through TrustGate",
             )
+            assert ext_act["alias"] == "untrusted_muse"
 
             # Universal peer discovery: untrusted_muse sees both peer-alpha and peer-beta equally.
             ext_dir, err = h.mcp_call(ext_tok, "find_agents")
-            assert not err and {"peer-alpha", "peer-beta"}.issubset({a["name"] for a in ext_dir["agents"]}), ext_dir
+            assert not err and {"peer-alpha", "peer-beta"}.issubset({a["alias"] for a in ext_dir["agents"]}), ext_dir
 
             # 3. Step 1 (Always ask): post task #1 -> held, invisible to peer-alpha; exact digest approves.
             p1, err = h.mcp_call(
@@ -299,8 +282,8 @@ def run_tests():
             tview = h.admin_get(f"/api/trust?agent_id={ext_id}")[2]
             assert tview["suggestion"]["mode"] == "accept_most", tview
 
-            # 5. Step 3 (Accept most): familiar (peer-alpha:research & peer-beta:digest) auto-deliver;
-            #    unfamiliar (peer-alpha:deploy & peer-beta:research) MUST STILL ASK!
+            # 5. Step 3 (Accept most): familiar (peer1_id:research & peer2_id:digest) auto-deliver;
+            #    unfamiliar (peer1_id:deploy & peer2_id:research) MUST STILL ASK!
             st, _, moved_acc = h.admin_post(
                 "/api/trust/set-level",
                 {
@@ -312,7 +295,6 @@ def run_tests():
             )
             assert st == 200 and moved_acc["mode"] == "accept_most" and moved_acc["window_seconds"] == 43200, (st, moved_acc)
 
-            # Unfamiliar kind (peer-alpha:deploy) and unfamiliar peer (peer-beta:research) ask!
             unfam_deploy = h.mcp_call(ext_tok, "post_task", to="peer-alpha", kind="deploy", key="dep-1", payload={"text": "Deploy prod"})[0]["task"]
             assert unfam_deploy["status"] == "review" and unfam_deploy["supervision_rung"] == "always_ask"
             assert unfam_deploy["decision_basis"]["reason"] == "unfamiliar", unfam_deploy
@@ -321,13 +303,29 @@ def run_tests():
             assert unfam_peer["status"] == "review" and unfam_peer["supervision_rung"] == "always_ask"
 
             # Familiar (peer-alpha:research) auto-delivers immediately (2 clean human-approved completions)!
-            fam_action_ids = []
             for idx in ("fam-1", "fam-2"):
                 pf = h.mcp_call(ext_tok, "post_task", to="peer-alpha", kind="research", key=idx, payload={"text": f"Familiar {idx}"})[0]["task"]
                 assert pf["status"] == "pending", pf
                 cf = h.mcp_call(peer1_tok, "claim_task")[0]["task"]
                 assert cf is not None and cf["id"] == pf["id"]
                 assert h.mcp_call(peer1_tok, "complete_task", id=cf["id"], attempt=1, result={"reply": "fam ok"})[1] is False
+
+            # v3 SECURITY REGRESSION #1 (UUID-keyed familiarity):
+            # Revoke peer-alpha (#1) and enroll a brand-new peer-alpha (#2) with the SAME alias.
+            # Posting kind="research" to "peer-alpha" MUST ask as 'unfamiliar' — zero inherited familiarity!
+            assert h.admin_post("/api/revoke", {"id": peer1_id})[0] == 200
+            peer1_v2 = h.mint("peer-alpha v2", "Brand new peer-alpha", scope="exchange", alias="peer-alpha")
+            assert peer1_v2["id"] != peer1_id
+            rebound_res = h.mcp_call(
+                ext_tok,
+                "post_task",
+                to="peer-alpha",
+                kind="research",
+                key="res-rebound",
+                payload={"text": "Must NOT auto-deliver to replacement UUID"},
+            )[0]["task"]
+            assert rebound_res["status"] == "review" and rebound_res["decision_basis"]["reason"] == "unfamiliar", rebound_res
+            assert h.mcp_call(peer1_v2["token"], "claim_task")[0]["task"] is None
 
             # Admin /api/messages surfaces trust_approved_by='accept_most' & can_say_should_have_asked=True!
             st, _, msgs = h.admin_get("/api/messages?limit=20")
@@ -341,7 +339,7 @@ def run_tests():
             tview = h.admin_get(f"/api/trust?agent_id={ext_id}")[2]
             assert tview["suggestion"]["mode"] == "autonomous", tview
 
-            # 6. Step 4 (Autonomous): even unfamiliar (peer-alpha:deploy) delivers without asking!
+            # 6. Step 4 (Autonomous): even unfamiliar (peer-alpha v2:deploy) delivers without asking!
             st, _, moved_auto = h.admin_post(
                 "/api/trust/set-level",
                 {
@@ -355,8 +353,8 @@ def run_tests():
 
             auto_dep = h.mcp_call(ext_tok, "post_task", to="peer-alpha", kind="deploy", key="dep-auto", payload={"text": "Auto deploy"})[0]["task"]
             assert auto_dep["status"] == "pending", auto_dep
-            c_dep = h.mcp_call(peer1_tok, "claim_task")[0]["task"]
-            assert c_dep is not None and h.mcp_call(peer1_tok, "complete_task", id=c_dep["id"], attempt=1, result={"reply": "deployed"})[1] is False
+            c_dep = h.mcp_call(peer1_v2["token"], "claim_task")[0]["task"]
+            assert c_dep is not None and h.mcp_call(peer1_v2["token"], "complete_task", id=c_dep["id"], attempt=1, result={"reply": "deployed"})[1] is False
 
             msgs = h.admin_get("/api/messages?limit=20")[2]
             dep_msg = next(m for m in msgs["tasks"] if m["key"] == "dep-auto")
@@ -364,19 +362,34 @@ def run_tests():
             auto_action_id = dep_msg["trust_action_id"]
 
             # 7. "Should have asked me" moves down ONE rung below its approver & is idempotent!
-            # Autonomous -> Accept most
             st, _, sha1 = h.admin_post("/api/review/should-have-asked", {"id": auto_action_id})
             assert st == 200 and sha1["moved_to"] == "accept_most" and sha1["already_recorded"] is False, (st, sha1)
-            # Second click is idempotent (no further drop!).
             st, _, sha1_dup = h.admin_post("/api/review/should-have-asked", {"id": auto_action_id})
             assert st == 200 and sha1_dup["already_recorded"] is True
             assert h.admin_get(f"/api/trust?agent_id={ext_id}")[2]["mode"] == "accept_most"
 
-            # Accept most -> Wait, then act (preserves 12h window AND resets familiarity for peer-alpha:research!)
             st, _, sha2 = h.admin_post("/api/review/should-have-asked", {"id": fam_action_id})
             assert st == 200 and sha2["moved_to"] == "wait_then_act", (st, sha2)
             tview = h.admin_get(f"/api/trust?agent_id={ext_id}")[2]
             assert tview["mode"] == "wait_then_act" and tview["window_seconds"] == 43200, tview
+
+            # v3 SECURITY REGRESSION #2 (UUID-pinned execution during wait_then_act window):
+            # Queue a task for peer1_v2 ("peer-alpha"), revoke peer1_v2 inside the window,
+            # and mint peer1_v3 ("peer-alpha"). After the timer elapses, peer1_v3 MUST get NOTHING!
+            q_hijack = h.mcp_call(
+                ext_tok,
+                "post_task",
+                to="peer-alpha",
+                kind="secret",
+                key="q-hijack",
+                payload={"text": "Only for peer1_v2"},
+            )[0]["task"]
+            assert q_hijack["supervision_rung"] == "wait_then_act"
+            assert h.admin_post("/api/revoke", {"id": peer1_v2["id"]})[0] == 200
+            peer1_v3 = h.mint("peer-alpha v3", "Successor inside wait window", scope="exchange", alias="peer-alpha")
+            time.sleep(2.3)
+            assert h.mcp_call(peer1_v3["token"], "claim_task")[0]["task"] is None
+            assert h.mcp_call(ext_tok, "get_task", id=q_hijack["id"])[0]["task"]["status"] == "cancelled"
 
             # Queue one message on wait_then_act, then click "Should have asked me" on an earlier wait_then_act
             # completion -> moves Wait, then act -> Always ask AND pulls the queued message back to Always ask!
@@ -386,20 +399,15 @@ def run_tests():
             assert st == 200 and sha3["moved_to"] == "always_ask", (st, sha3)
             assert h.admin_get(f"/api/trust?agent_id={ext_id}")[2]["mode"] == "always_ask"
             time.sleep(2.3)
-            # Pulled-back queued item MUST NOT auto-deliver!
             assert h.mcp_call(peer2_tok, "claim_task")[0]["task"] is None
             assert h.mcp_call(ext_tok, "get_task", id=q_pullback["id"])[0]["task"]["supervision_rung"] == "always_ask"
 
-            # Switching back to accept_most now asks on BOTH peer-alpha:research AND peer-beta:digest
-            # with reason='corrected' because should-have-asked reset familiarity on both patterns!
+            # Switching back to accept_most asks on peer-beta:digest with reason='corrected'!
             tview = h.admin_get(f"/api/trust?agent_id={ext_id}")[2]
             assert h.admin_post(
                 "/api/trust/set-level",
                 {"agent_id": ext_id, "trust_level": "accept_most", "expected_revision": tview["revision"]},
             )[0] == 200
-            after_corr = h.mcp_call(ext_tok, "post_task", to="peer-alpha", kind="research", key="res-corr", payload={"text": "Should ask"})[0]["task"]
-            assert after_corr["status"] == "review" and after_corr["decision_basis"]["reason"] == "corrected", after_corr
-
             after_corr_beta = h.mcp_call(ext_tok, "post_task", to="peer-beta", kind="digest", key="dig-corr", payload={"text": "Should also ask"})[0]["task"]
             assert after_corr_beta["status"] == "review" and after_corr_beta["decision_basis"]["reason"] == "corrected", after_corr_beta
 
@@ -415,16 +423,19 @@ def run_tests():
             assert cfail is not None and h.mcp_call(peer2_tok, "complete_task", id=cfail["id"], attempt=1, status="failed", result={"error": "refused"})[1] is False
             assert h.admin_get(f"/api/trust?agent_id={ext_id}")[2]["mode"] == "always_ask"
 
-            # 9. Revoking agent cancels all remaining held actions in TrustGate!
+            # 9. v3 SECURITY REGRESSION #3 (Revocation tombstoning):
+            # Revoking agent cancels all remaining held actions AND tombstones its TrustGate envelope (state='blocked')!
             assert h.admin_post("/api/revoke", {"id": ext_id})[0] == 200
             rev = h.admin_get("/api/review")[2]
             assert rev["held_actions"] == [], rev
+            ext_env = next(e for e in rev["envelopes"] if e["actor"] == ext_id)
+            assert ext_env["state"] == "blocked", ext_env
 
             # 10. Audit log records every trust/review lifecycle event with zero secrets.
             st, _, aud = h.admin_get("/api/audit?limit=100")
             assert st == 200
             aud_json = json.dumps(aud)
-            for secret_val in (ext_tok, peer1_tok, peer2_tok, h.reg_token):
+            for secret_val in (ext_tok, peer1_tok, peer2_tok):
                 assert secret_val not in aud_json
             events = {e["event"] for e in aud["events"]}
             for expected in (
@@ -441,4 +452,4 @@ def run_tests():
 
 if __name__ == "__main__":
     run_tests()
-    print("ok (4-step progressive trust + learned familiarity + release/stop/should-have-asked)")
+    print("ok (v3 progressive trust + UUID-keyed familiarity + alias-rebind safety + tombstoning)")

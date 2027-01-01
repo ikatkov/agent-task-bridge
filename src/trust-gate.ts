@@ -23,7 +23,12 @@ import {
   type BridgeBackend,
   type BridgeTaskRecord,
 } from "./trust/bridge-adapter.ts";
-import { postTaskAtomic, recordAuditEvent, syncAgentTrustInDb } from "./db.js";
+import {
+  postTaskAtomic,
+  recordAuditEvent,
+  resolveRecipientByRef,
+  syncAgentTrustInDb,
+} from "./db.js";
 import { maybeSendTaskNudge } from "./notify.js";
 import { LIMITS, TRUST_WINDOWS } from "./validation.js";
 
@@ -41,10 +46,11 @@ interface TrustGateEnv {
 
 interface RawAgentRow {
   id: string;
+  alias: string | null;
   name: string;
   scope: "send" | "receive" | "exchange";
   target_agent_id: string | null;
-  enrollment: "invite" | "mint" | "register";
+  enrollment: "invite" | "mint";
   state: "pending" | "active" | "revoked";
   expires_at: number | null;
   created_at: number;
@@ -58,6 +64,7 @@ function toBridgeAgent(row: RawAgentRow | null): BridgeAgentRecord | undefined {
   if (!row) return undefined;
   return {
     id: row.id,
+    alias: row.alias,
     name: row.name,
     scope: row.scope,
     targetAgentId: row.target_agent_id,
@@ -93,20 +100,11 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
 
     const readAgentById = async (id: string): Promise<RawAgentRow | null> =>
       (await this.env.DB.prepare(
-        `SELECT id, name, scope, target_agent_id, enrollment, state, expires_at,
+        `SELECT id, alias, name, scope, target_agent_id, enrollment, state, expires_at,
                 created_at, revoked_at, trust_level, trust_window_seconds, trust_revision
          FROM agents WHERE id = ?1`
       )
         .bind(id)
-        .first<RawAgentRow>()) ?? null;
-
-    const readAgentByName = async (name: string): Promise<RawAgentRow | null> =>
-      (await this.env.DB.prepare(
-        `SELECT id, name, scope, target_agent_id, enrollment, state, expires_at,
-                created_at, revoked_at, trust_level, trust_window_seconds, trust_revision
-         FROM agents WHERE lower(name) = lower(?1)`
-      )
-        .bind(name)
         .first<RawAgentRow>()) ?? null;
 
     const toLiveGrant = (row: RawAgentRow | null): Grant | undefined => {
@@ -129,8 +127,9 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
       async getAgentById(id) {
         return toBridgeAgent(await readAgentById(id));
       },
-      async getAgentByName(name) {
-        return toBridgeAgent(await readAgentByName(name));
+      resolveRecipient: async (ref) => {
+        const row = (await resolveRecipientByRef(this.env.DB, ref)) as RawAgentRow | null;
+        return toBridgeAgent(row);
       },
       enqueueTask: async ({
         sender,
@@ -153,7 +152,7 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
             enrollment: sender.enrollment,
           },
           {
-            to: recipient.name,
+            toId: recipient.id,
             kind,
             payload,
             key: key ?? null,
@@ -289,7 +288,7 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
   private async readAgent(agentId: string): Promise<RawAgentRow | null> {
     return (
       (await this.env.DB.prepare(
-        `SELECT id, name, scope, target_agent_id, enrollment, state, expires_at,
+        `SELECT id, alias, name, scope, target_agent_id, enrollment, state, expires_at,
                 created_at, revoked_at, trust_level, trust_window_seconds, trust_revision
          FROM agents WHERE id = ?1`
       )
@@ -594,7 +593,7 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
     const patterns = await this.engine.getLearnedPatterns(envelope.id);
     return {
       agent_id: agent.id,
-      agent_name: agent.name,
+      agent_name: agent.alias || agent.name,
       mode: envelope.currentRung,
       window_seconds: windowSec,
       revision: envelope.revision,
@@ -623,7 +622,7 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
     return {
       action,
       agent_id: action.spec.caller.actor,
-      agent_name: agent?.name ?? String(action.spec.facts?.senderName ?? action.spec.caller.actor),
+      agent_name: (agent ? agent.alias || agent.name : null) ?? String(action.spec.facts?.senderName ?? action.spec.caller.actor),
       approved_by_level: isAuto ? action.approvalSource : null,
       can_say_should_have_asked:
         action.status === "completed" && isAuto && !action.shouldHaveAsked,
@@ -888,7 +887,7 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
     return { envelope };
   }
 
-  async onAgentRevoked(agentId: string, actorLabel: string): Promise<{ cancelled: number }> {
+  async onAgentRevoked(agentId: string, actorLabel: string): Promise<{ cancelled: number; tombstoned_envelopes: number }> {
     const held = await this.engine.listActions({ tenant: "bridge", status: "held" });
     let cancelled = 0;
     for (const a of held) {
@@ -903,8 +902,22 @@ export class TrustGate extends DurableObject<TrustGateEnv> {
         // Already transitioned concurrently.
       }
     }
+    // Explicitly tombstone all TrustEnvelopes belonging to the revoked agent UUID.
+    // (Recipient familiarity is already UUID-keyed `${recipient.id}:${kind}`, so any
+    // replacement agent with a new UUID starts completely unfamiliar.)
+    let tombstonedEnvelopes = 0;
+    const envs = await this.engine.listEnvelopes("bridge");
+    for (const env of envs) {
+      if (env.actor !== agentId || env.state === "blocked") continue;
+      try {
+        await this.engine.blockEnvelope(env.id, actorLabel, "agent_revoked");
+        tombstonedEnvelopes++;
+      } catch {
+        // Already blocked/retired concurrently.
+      }
+    }
     await this.syncAlarm();
-    return { cancelled };
+    return { cancelled, tombstoned_envelopes: tombstonedEnvelopes };
   }
 
   async onAgentPolicyChanged(agentId: string, actorLabel: string): Promise<void> {

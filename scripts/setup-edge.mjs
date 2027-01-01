@@ -12,7 +12,7 @@
  *      policy protecting `agent-task-bridge-admin` (`HttpOnly`, `SameSite=Lax`
  *      for Safari/iOS OAuth compatibility, IdP-only login).
  *   3. Preflight drift checks for Bot Management, D1 database, and Worker
- *      secret presence (`UI_OWNER`, optional `REGISTRATION_TOKEN`).
+ *      secret presence (`UI_OWNER`).
  *
  * Usage:
  *   BRIDGE_ZONE=example.com \
@@ -416,15 +416,6 @@ if (Array.isArray(adminSecrets)) {
     ok(`Secret 'UI_OWNER' is set on ${ADMIN_WORKER}`);
   } else {
     drift(`Required secret 'UI_OWNER' is NOT set on ${ADMIN_WORKER} (Admin UI fails closed with 403 until set)`);
-  }
-}
-
-const apiSecrets = runCf(["workers", "secrets", "list", "--worker", API_WORKER], { allowNotFound: true });
-if (Array.isArray(apiSecrets)) {
-  if (apiSecrets.some((s) => s.name === "REGISTRATION_TOKEN")) {
-    ok(`Optional secret 'REGISTRATION_TOKEN' is set on ${API_WORKER} (local /register enabled)`);
-  } else {
-    ok(`Optional secret 'REGISTRATION_TOKEN' is not set on ${API_WORKER} (local /register disabled)`);
   }
 }
 

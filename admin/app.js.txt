@@ -948,6 +948,11 @@ function hideMint() {
   el("copy-mcp-url").textContent = "Copy MCP URL";
 }
 
+function agentDisplayLabel(agent) {
+  if (!agent) return "";
+  return agent.alias || agent.name || (agent.id ? agent.id.slice(0, 8) : "");
+}
+
 function populateTargetSelect(selectEl, receivers) {
   const previous = selectEl.value;
   selectEl.replaceChildren();
@@ -958,7 +963,8 @@ function populateTargetSelect(selectEl, receivers) {
     return;
   }
   for (const agent of receivers) {
-    const opt = make("option", "", `${agent.name} (${agent.enrollment})`);
+    const primary = agent.alias ? `${agent.alias}` : `${agent.name} (${agent.id.slice(0, 8)})`;
+    const opt = make("option", "", `${primary} · ${agent.enrollment}`);
     opt.value = agent.id;
     selectEl.append(opt);
   }
@@ -969,14 +975,25 @@ function populateTargetSelect(selectEl, receivers) {
 
 function channelKeyFor(task) {
   if (task.thread_id) return "thread:" + task.thread_id;
-  const pair = [task.sender, task.recipient].sort();
+  const a = task.sender_id || task.sender;
+  const b = task.recipient_id || task.recipient;
+  const pair = [a, b].sort();
   return "dm:" + pair.join("\u0000");
 }
 
-function channelLabelFor(key) {
+function dmPartiesFor(task) {
+  const s = { id: task.sender_id || task.sender, label: task.sender, retired: Boolean(task.sender_retired) };
+  const r = { id: task.recipient_id || task.recipient, label: task.recipient, retired: Boolean(task.recipient_retired) };
+  const ordered = s.id <= r.id ? [s, r] : [r, s];
+  const labels = ordered.map((p) => (p.retired && p.id ? `${p.label} (retired)` : p.label));
+  return { label: labels.join(" ↔ "), avatars: ordered.map((p) => p.label) };
+}
+
+function channelLabelFor(key, channels = []) {
   if (key === "all") return "# all-messages";
   if (key.startsWith("thread:")) return "# " + key.slice(7);
-  if (key.startsWith("dm:")) return key.slice(3).split("\u0000").join(" ↔ ");
+  const found = channels.find((c) => c.key === key);
+  if (found) return found.label;
   return key;
 }
 
@@ -986,7 +1003,15 @@ function buildChannels(tasks) {
     const key = channelKeyFor(t);
     let entry = map.get(key);
     if (!entry) {
-      entry = { key, label: channelLabelFor(key), count: 0, hasOpen: false, latest: t };
+      const dm = key.startsWith("dm:") ? dmPartiesFor(t) : null;
+      entry = {
+        key,
+        label: dm ? dm.label : channelLabelFor(key),
+        avatars: dm ? dm.avatars : [],
+        count: 0,
+        hasOpen: false,
+        latest: t,
+      };
       map.set(key, entry);
     }
     entry.count++;
@@ -1013,7 +1038,7 @@ function makeChannelButton(item) {
   icon.setAttribute("aria-hidden", "true");
   if (item.key.startsWith("dm:")) {
     icon.className = "channel-icon pair";
-    for (const name of item.key.slice(3).split("\u0000")) icon.append(makeAvatar(name, "mini"));
+    for (const name of item.avatars || []) icon.append(makeAvatar(name, "mini"));
   } else {
     icon.textContent = "#";
   }
@@ -1059,6 +1084,7 @@ function renderChannels(tasks) {
     if (group.length) nodes.push(make("h2", "channel-group", title), ...group.map(makeChannelButton));
   }
   replaceKeepingFocus(el("channel-list"), ...nodes);
+  return channels;
 }
 
 /* ---------- Messages: scrolling & collapsed posts ---------- */
@@ -1216,9 +1242,12 @@ function makeAskRow(t, leaseExpired, showRaw) {
   const row = make("div", "msg-row ask");
   const body = make("div", "msg-body");
   const head = make("div", "msg-head");
+  const senderLabel = t.sender_retired && t.sender_id ? `${t.sender} (retired · ${t.sender_id.slice(0, 6)})` : t.sender;
+  const recipientLabel =
+    t.recipient_retired && t.recipient_id ? `${t.recipient} (retired · ${t.recipient_id.slice(0, 6)})` : t.recipient;
   head.append(
-    make("span", "msg-author", t.sender),
-    make("span", "msg-to", `→ ${t.recipient}`),
+    make("span", "msg-author", senderLabel),
+    make("span", "msg-to", `→ ${recipientLabel}`),
     makeTimestamp(t.created_at),
     badge(capitalize(t.status), t.status),
     badge(t.kind, "kind")
@@ -1240,7 +1269,9 @@ function makeReplyRow(t, showRaw) {
   const row = make("div", "msg-row reply");
   const body = make("div", "msg-body");
   const head = make("div", "msg-head");
-  head.append(make("span", "msg-author", t.recipient), makeTimestamp(t.updated_at));
+  const recipientLabel =
+    t.recipient_retired && t.recipient_id ? `${t.recipient} (retired · ${t.recipient_id.slice(0, 6)})` : t.recipient;
+  head.append(make("span", "msg-author", recipientLabel), makeTimestamp(t.updated_at));
   if (t.status !== "done") head.append(badge(capitalize(t.status), t.status));
   if (t.attempts > 1) head.append(badge(`attempt ${t.attempts}/${t.max_attempts}`));
   body.append(head);
@@ -1330,7 +1361,7 @@ function renderMessagesView(tasks) {
     const full = fullTasks.get(t.id);
     return full && full.updated_at === t.updated_at ? { ...t, ...full, payload_truncated: false, result_truncated: false } : t;
   });
-  renderChannels(mergedTasks);
+  const channels = renderChannels(mergedTasks);
 
   const statusFilter = el("filter-status").value;
   const showRaw = el("toggle-raw").checked;
@@ -1339,7 +1370,7 @@ function renderMessagesView(tasks) {
   const ordered = inChannel.filter((t) => !statusFilter || t.status === statusFilter).reverse();
 
   const openCount = inChannel.filter(isOpen).length;
-  el("channel-title").textContent = channelLabelFor(selectedChannel);
+  el("channel-title").textContent = channelLabelFor(selectedChannel, channels);
   el("channel-sub").textContent =
     plural(inChannel.length, "exchange") + (openCount ? `, ${openCount} still open` : "");
 
@@ -1428,10 +1459,13 @@ function renderInvites(invites) {
     const meta = make("div", "meta");
     const expires = make("span", "", `expires ${fmtTime(inv.expires_at)}`);
     const tb = formatTrustBadge(inv.trust_level, inv.trust_window_seconds);
-    meta.append(badge("Invited", "pending"), badge(formatScope(inv.scope, inv.target_name)));
+    meta.append(badge("Invited", "pending"));
+    if (inv.alias) meta.append(badge(`@${inv.alias}`, "active"));
+    meta.append(badge(formatScope(inv.scope, inv.target_name)));
     if (inv.scope !== "receive") meta.append(badge(tb.text, tb.cls));
     meta.append(expires);
-    info.append(make("strong", "row-title", `Invite ${inv.id.slice(0, 8)}`), meta);
+    const title = inv.alias ? `Invite for @${inv.alias} (${inv.id.slice(0, 8)})` : `Invite ${inv.id.slice(0, 8)}`;
+    info.append(make("strong", "row-title", title), meta);
 
     const btn = makeButton("secondary", "Cancel", async () => {
       if (!confirm(`Cancel invitation ${inv.id.slice(0, 8)}?`)) return;
@@ -1455,6 +1489,17 @@ function renderInvites(invites) {
 
 function makeEditPanel(agent) {
   const panel = make("div", "edit-panel");
+
+  const aliasLbl = make("label", "", "Address alias (optional — blank for UUID-only)");
+  const aliasInp = document.createElement("input");
+  aliasInp.placeholder = "e.g. muse, dot";
+  aliasInp.maxLength = 64;
+  aliasInp.pattern = "[a-z][a-z0-9_-]{0,63}";
+  aliasInp.autocomplete = "off";
+  aliasInp.autocapitalize = "none";
+  aliasInp.spellcheck = false;
+  aliasInp.value = agent.alias || "";
+  aliasLbl.append(aliasInp);
 
   const scopeLbl = make("label", "", "Permission");
   const scopeSel = document.createElement("select");
@@ -1540,10 +1585,13 @@ function makeEditPanel(agent) {
     if ((nextScope === "receive" || nextScope === "send") && agent.open_sent > 0) {
       warnings.push(`Pending outbound tasks sent by ${agent.name} outside the new scope will be cancelled.`);
     }
+    const label = agentDisplayLabel(agent);
     const summaryTrust =
       nextScope === "receive" ? "" : `, ${formatTrustBadge(nextTrustLevel, nextWindow).text}`;
+    const nextAlias = aliasInp.value.trim().toLowerCase() || null;
+    const aliasSummary = nextAlias !== (agent.alias || null) ? `, alias: ${nextAlias || "(none)"}` : "";
     const confirmMsg =
-      `Update '${agent.name}' (${SCOPE_LABELS[nextScope]}${summaryTrust})?` +
+      `Update '${label}' (${SCOPE_LABELS[nextScope]}${summaryTrust}${aliasSummary})?` +
       (warnings.length ? "\n\n" + warnings.join("\n") : "");
     if (!confirm(confirmMsg)) return;
 
@@ -1552,6 +1600,7 @@ function makeEditPanel(agent) {
       const nextEmail = emailInp.value.trim();
       await apiPost("/api/update-scope", {
         id: agent.id,
+        alias: nextAlias,
         scope: nextScope,
         target_agent_id: nextTarget,
         trust_level: nextTrustLevel,
@@ -1559,10 +1608,10 @@ function makeEditPanel(agent) {
         notify_email: nextEmail || null,
       });
       editingAgentId = null;
-      setNotice(`Updated permissions and trust level for ${agent.name}.`);
+      setNotice(`Updated settings for ${nextAlias || agent.name}.`);
       await refresh();
     } catch (e) {
-      setNotice("Could not update permission: " + e.message, true);
+      setNotice("Could not update settings: " + e.message, true);
       saveBtn.disabled = false;
     }
   });
@@ -1573,11 +1622,12 @@ function makeEditPanel(agent) {
 
   const actions = make("div", "actions");
   actions.append(saveBtn, cancelBtn);
-  panel.append(scopeLbl, targetLbl, trustLbl, winLbl, emailLbl, actions);
+  panel.append(aliasLbl, scopeLbl, targetLbl, trustLbl, winLbl, emailLbl, actions);
   return panel;
 }
 
 function makeAgentActions(agent) {
+  const label = agentDisplayLabel(agent);
   const actions = make("div", "actions");
   if (agent.state === "active" && editingAgentId !== agent.id) {
     if (agent.scope !== "receive") {
@@ -1585,7 +1635,7 @@ function makeAgentActions(agent) {
       trustBtn.dataset.key = "trustbtn:" + agent.id;
       actions.append(trustBtn);
     }
-    const editBtn = makeButton("secondary", "Edit permission", () => {
+    const editBtn = makeButton("secondary", "Edit", () => {
       editingAgentId = agent.id;
       renderAgents(currentState.agents);
       for (const sel of el("agents").querySelectorAll("select")) {
@@ -1595,34 +1645,39 @@ function makeAgentActions(agent) {
     editBtn.dataset.key = "edit:" + agent.id;
     actions.append(editBtn);
 
-    if (agent.enrollment === "mint") {
-      const rotBtn = makeButton("secondary", "Rotate token", async () => {
-        if (!confirm(`Rotate connector token for '${agent.name}'? Its current token will stop working immediately.`)) return;
-        try {
-          rotatedToken = await apiPost("/api/rotate-token", { id: agent.id });
-          el("rotated-summary").textContent = `New connector token ready for '${rotatedToken.name}'`;
-          el("rotated-box").hidden = false;
-          el("copy-rotated-token").textContent = "Copy new token";
-          setNotice(`Rotated token for ${rotatedToken.name}.`);
-          if (auditLoaded) refreshAudit();
-        } catch (e) {
-          setNotice("Could not rotate token: " + e.message, true);
-        }
-      });
-      rotBtn.dataset.key = "rotate:" + agent.id;
-      actions.append(rotBtn);
-    }
+    const rotBtn = makeButton("secondary", "Rotate token", async () => {
+      if (
+        !confirm(
+          `Rotate token for '${label}'? Its current token stops working immediately, while its UUID, alias, trust level, and history continue.`
+        )
+      ) {
+        return;
+      }
+      try {
+        rotatedToken = await apiPost("/api/rotate-token", { id: agent.id });
+        const rotLabel = rotatedToken.alias || rotatedToken.name;
+        el("rotated-summary").textContent = `New token ready for '${rotLabel}' (cred #${rotatedToken.cred_epoch || ""})`;
+        el("rotated-box").hidden = false;
+        el("copy-rotated-token").textContent = "Copy new token";
+        setNotice(`Rotated token for ${rotLabel}.`);
+        await refresh();
+      } catch (e) {
+        setNotice("Could not rotate token: " + e.message, true);
+      }
+    });
+    rotBtn.dataset.key = "rotate:" + agent.id;
+    actions.append(rotBtn);
   }
   const btn = makeButton("danger", agent.state === "pending" ? "Cancel" : "Revoke", async () => {
     const msg =
       agent.state === "pending"
-        ? `Cancel pending agent '${agent.name}'?`
-        : `Revoke '${agent.name}'? Its token will stop working, its pending tasks will be cancelled, and tasks addressed to it will fail.`;
+        ? `Cancel pending agent '${label}'?`
+        : `Revoke '${label}'? Its token stops working, its pending tasks are cancelled, tasks addressed to it fail, its trust history is tombstoned, and its alias (if any) becomes free for a fresh agent.`;
     if (!confirm(msg)) return;
     try {
       await apiPost("/api/revoke", { id: agent.id });
       if (editingAgentId === agent.id) editingAgentId = null;
-      setNotice(`Access revoked for ${agent.name}.`);
+      setNotice(`Access revoked for ${label}.`);
       await refresh();
     } catch (e) {
       setNotice("Revocation failed: " + e.message, true);
@@ -1635,10 +1690,17 @@ function makeAgentActions(agent) {
 
 function buildAgentRow(agent, { allowActions = true } = {}) {
   const isInactive = agent.state === "revoked" || agent.state === "expired";
+  const label = agentDisplayLabel(agent);
   const li = make("li", isInactive ? agent.state : "");
   const info = make("div", "row-info");
   const title = make("div", "row-head");
-  title.append(make("strong", "row-title", agent.name), badge(capitalize(agent.state), agent.state));
+  title.append(make("strong", "row-title", label));
+  if (agent.alias && agent.name && agent.name.toLowerCase() !== agent.alias.toLowerCase()) {
+    title.append(badge(`display: ${agent.name}`));
+  } else if (!agent.alias && !isInactive) {
+    title.append(badge("UUID-only"));
+  }
+  title.append(badge(capitalize(agent.state), agent.state));
   info.append(title);
 
   if (agent.description) {
@@ -1683,19 +1745,24 @@ function buildAgentRow(agent, { allowActions = true } = {}) {
   }
   const seen = make("span", "", agent.last_seen_at ? `last seen ${fmtAgo(agent.last_seen_at)}` : "never seen");
   if (agent.last_seen_at) seen.title = fmtTime(agent.last_seen_at);
+  const idSpan = make("span", "", `id ${agent.id.slice(0, 8)}`);
+  idSpan.title = agent.id;
   meta.append(
     seen,
     make("span", "", `inbox ${agent.open_inbox || 0}`),
     make("span", "", `sent ${agent.open_sent || 0}`),
-    make("span", "", `id ${agent.id.slice(0, 8)}`)
+    idSpan
   );
+  if (agent.cred_epoch && agent.cred_epoch > 1) {
+    meta.append(make("span", "", `cred #${agent.cred_epoch}`));
+  }
   if (agent.expires_at && !isInactive) {
     meta.append(make("span", "", `expires ${fmtTime(agent.expires_at)}`));
   }
   info.append(meta);
 
   if (agent.state === "active" && editingAgentId === agent.id) info.append(makeEditPanel(agent));
-  li.append(makeAvatar(agent.name), info);
+  li.append(makeAvatar(label), info);
   if (allowActions && agent.state !== "revoked") li.append(makeAgentActions(agent));
   return li;
 }
@@ -2747,17 +2814,15 @@ async function refreshState() {
   agPill.title = plural(activeAgents, "active agent");
   agPill.hidden = activeAgents === 0;
 
-  const hasExternal = state.agents.some(
-    (a) => (a.enrollment === "invite" || a.enrollment === "mint") && (a.state === "active" || a.state === "pending")
-  ) || state.invites.length > 0;
-  el("revoke-all-external").disabled = !hasExternal;
+  const hasLive = state.agents.some((a) => a.state === "active" || a.state === "pending") || state.invites.length > 0;
+  el("revoke-all-external").disabled = !hasLive;
 
   const receivers = state.agents.filter((a) => a.state === "active" && a.scope !== "send");
   populateTargetSelect(el("invite-target"), receivers);
   populateTargetSelect(el("mint-target"), receivers);
   if (issuedInvite && !state.invites.some((i) => i.id === issuedInvite.id)) hideInvite();
 
-  for (const agent of [...state.agents].reverse()) avatarClass(agent.name);
+  for (const agent of [...state.agents].reverse()) avatarClass(agentDisplayLabel(agent));
   const invSec = el("invites-section");
   if (invSec) invSec.classList.toggle("empty-mobile", !state.invites.length);
   renderInvites(state.invites);
@@ -2881,10 +2946,10 @@ el("copy-rotated-token").onclick = async () => {
   }
 };
 el("revoke-all-external").onclick = async () => {
-  if (!confirm("EMERGENCY: Revoke ALL external (invited and minted) agents and cancel ALL unclaimed invites? Local registered sessions will remain active.")) return;
+  if (!confirm("EMERGENCY: Revoke ALL active and pending agents and cancel ALL unclaimed invites?")) return;
   try {
-    const res = await apiPost("/api/revoke-all-external", {});
-    setNotice(`Revoked ${res.revoked_agents} external agent(s) and cancelled ${res.cancelled_invites} invite(s).`);
+    const res = await apiPost("/api/revoke-all", {});
+    setNotice(`Revoked ${res.revoked_agents} agent(s) and cancelled ${res.cancelled_invites} invite(s).`);
     await refresh();
   } catch (e) {
     setNotice("Emergency revocation failed: " + e.message, true);
@@ -2938,19 +3003,23 @@ el("invite-form").onsubmit = async (event) => {
     setNotice("Select an active receiving target for Agent asks only.", true);
     return;
   }
+  const aliasRaw = el("invite-alias").value.trim().toLowerCase();
   const trust_window_seconds = Number(el("invite-window").value) || 300;
   el("invite-btn").disabled = true;
   hideInvite();
   setNotice("");
   try {
     issuedInvite = await apiPost("/api/invite", {
+      ...(aliasRaw ? { alias: aliasRaw } : {}),
       scope,
       target_agent_id: target,
       trust_level: inviteTrustLevel,
       trust_window_seconds,
     });
-    el("invite-expires").textContent = `Private link ready · expires ${fmtTime(issuedInvite.expires_at)}`;
+    const aliasNote = issuedInvite.alias ? ` for @${issuedInvite.alias}` : "";
+    el("invite-expires").textContent = `Private link ready${aliasNote} · expires ${fmtTime(issuedInvite.expires_at)}`;
     el("issued-invite").hidden = false;
+    el("invite-alias").value = "";
     setNotice("Invite link created.");
     await refresh();
   } catch (e) {
@@ -2968,10 +3037,12 @@ el("mint-form").onsubmit = async (event) => {
     setNotice("Select an active receiving target for Agent asks only.", true);
     return;
   }
+  const aliasRaw = el("mint-alias").value.trim().toLowerCase();
   const ttlRaw = el("mint-ttl").value.trim();
   const emailRaw = el("mint-email").value.trim();
   const trust_window_seconds = Number(el("mint-window").value) || 300;
   const body = {
+    ...(aliasRaw ? { alias: aliasRaw } : {}),
     name: el("mint-name").value.trim(),
     description: el("mint-desc").value.trim(),
     scope,
@@ -2986,13 +3057,15 @@ el("mint-form").onsubmit = async (event) => {
   setNotice("");
   try {
     issuedMint = await apiPost("/api/mint", body);
-    el("mint-summary").textContent = `Connector token ready for '${issuedMint.name}'`;
+    const label = issuedMint.alias || issuedMint.name;
+    el("mint-summary").textContent = `Connector token ready for '${label}'`;
     el("issued-mint").hidden = false;
+    el("mint-alias").value = "";
     el("mint-name").value = "";
     el("mint-desc").value = "";
     el("mint-email").value = "";
     el("mint-ttl").value = "";
-    setNotice(`Minted token for ${issuedMint.name}.`);
+    setNotice(`Minted token for ${label}.`);
     await refresh();
   } catch (e) {
     setNotice("Could not mint token: " + e.message, true);

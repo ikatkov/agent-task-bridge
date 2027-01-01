@@ -5,8 +5,7 @@ export const LIMITS = {
   SMALL_BODY: 4096,
   ADMIN_BODY: 8192,
   MAX_INVITES: 20,
-  MAX_EXTERNAL_AGENTS: 100,
-  MAX_LOCAL_AGENTS: 200,
+  MAX_AGENTS: 200,
   MAX_OPEN_RECIPIENT: 100,
   MAX_OPEN_SENDER: 20,
   MAX_REVIEW_PER_SENDER: 10,
@@ -14,7 +13,6 @@ export const LIMITS = {
   MAX_SENDER_PER_DAY: 500,
   INVITE_TTL_SECONDS: 900,
   MAX_NOT_BEFORE_FUTURE_SECONDS: 30 * 24 * 3600,
-  IDLE_REGISTER_REVOKE_SECONDS: 14 * 24 * 3600,
   PENDING_TASK_TTL_SECONDS: 14 * 24 * 3600,
   CANCELLED_TASK_RETENTION_SECONDS: 24 * 3600,
   TERMINAL_TASK_RETENTION_SECONDS: 30 * 24 * 3600,
@@ -22,7 +20,7 @@ export const LIMITS = {
   NOTIFY_COOLDOWN_SECONDS: 60,
 };
 
-const RESERVED_NAMES = new Set([
+const RESERVED_ALIASES = new Set([
   "admin",
   "administrator",
   "operator",
@@ -47,6 +45,8 @@ export const hex = (bytes) =>
 export const randomHex = (byteLength) =>
   hex(crypto.getRandomValues(new Uint8Array(byteLength)));
 
+export const newAgentId = () => crypto.randomUUID().toLowerCase();
+
 export async function sha256Hex(value) {
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(value));
   return hex(new Uint8Array(digest));
@@ -59,16 +59,63 @@ export function timingSafeEqualString(a, b) {
   return crypto.subtle.timingSafeEqual(left, right);
 }
 
-export function isValidAgentName(name) {
-  return (
-    typeof name === "string" &&
-    /^[a-z][a-z0-9_-]{0,63}$/.test(name) &&
-    !RESERVED_NAMES.has(name)
-  );
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+export function isValidUuid(id) {
+  return typeof id === "string" && UUID_RE.test(id.toLowerCase());
+}
+
+export function isValidAgentId(id) {
+  return typeof id === "string" && UUID_RE.test(id);
+}
+
+export function isValidInviteId(id) {
+  return typeof id === "string" && /^[0-9a-f]{32}$/.test(id);
 }
 
 export function isValidId(id) {
-  return typeof id === "string" && /^[0-9a-f]{32}$/.test(id);
+  return isValidAgentId(id) || isValidInviteId(id);
+}
+
+// Verified prose address (e.g. `muse`, `dot`, `grok-bot`): lowercase slug, never reserved, never UUID-shaped.
+export function isValidAlias(alias) {
+  return (
+    typeof alias === "string" &&
+    /^[a-z][a-z0-9_-]{0,63}$/.test(alias) &&
+    !RESERVED_ALIASES.has(alias) &&
+    !UUID_RE.test(alias)
+  );
+}
+
+export function normalizeAlias(raw) {
+  if (raw === undefined || raw === null) return { ok: true, alias: null };
+  if (typeof raw !== "string") return { ok: false, alias: null };
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "") return { ok: true, alias: null };
+  if (!isValidAlias(trimmed)) return { ok: false, alias: null };
+  return { ok: true, alias: trimmed };
+}
+
+// Non-unique friendly display name (e.g. `muse`, `Claude Code`, `Antigravity (rf-amp)`).
+// Printable ASCII only; prevents invisible Unicode smuggling, reserved-word spoofing, UUID spoofing, and credential leaks.
+export function isValidDisplayName(name) {
+  if (typeof name !== "string") return false;
+  const trimmed = name.trim();
+  if (!trimmed || !/^[ -~]{1,64}$/.test(trimmed)) return false;
+  const lower = trimmed.toLowerCase();
+  if (RESERVED_ALIASES.has(lower)) return false;
+  if (UUID_RE.test(lower)) return false;
+  if (/[a-f0-9]{64}/i.test(trimmed)) return false;
+  if (/\b(?:agent|invite|pair)_/i.test(trimmed)) return false;
+  return true;
+}
+
+// Recipient address accepted by `post_task(to=...)`: either an agent UUID or a verified alias slug.
+export function isValidRecipientRef(to) {
+  if (typeof to !== "string") return false;
+  const trimmed = to.trim();
+  if (!trimmed) return false;
+  return isValidUuid(trimmed) || isValidAlias(trimmed.toLowerCase());
 }
 
 export function isValidTaskId(id) {
@@ -131,7 +178,7 @@ export function isValidDescription(desc, { allowEmpty = false } = {}) {
   if (!trimmed) return allowEmpty && desc.length === 0;
   // Printable ASCII only to eliminate invisible Unicode prompt-injection / tag smuggling.
   if (!/^[ -~]{1,200}$/.test(trimmed)) return false;
-  // Prevent accidental credential leakage into the public directory.
+  // Prevent accidental credential leakage into the directory.
   if (/[a-f0-9]{64}/i.test(trimmed)) return false;
   if (/\b(?:agent|invite|pair)_/i.test(trimmed)) return false;
   return true;
@@ -157,15 +204,6 @@ export function isValidTokenFormat(token, prefixes) {
     }
   }
   return false;
-}
-
-export function isValidRegistrationSecret(secret) {
-  return (
-    typeof secret === "string" &&
-    secret.length >= 32 &&
-    !secret.includes("replace-with") &&
-    !/^(agent_|pair_|invite_)/.test(secret)
-  );
 }
 
 export function parseNotBefore(raw, nowSec) {

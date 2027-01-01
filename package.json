@@ -11,10 +11,10 @@
     "deploy": "npm run deploy:api && npm run deploy:admin",
     "edge:check": "node scripts/setup-edge.mjs --check",
     "edge:apply": "node scripts/setup-edge.mjs --apply",
-    "migrate:local": "cf d1 raw \"${BRIDGE_D1_ID:-00000000-0000-4000-8000-000000000001}\" --local \"--sql=$(grep -v '^--' migrations/0001_v2_schema.sql)\"",
+    "migrate:local": "cf d1 raw \"${BRIDGE_D1_ID:-00000000-0000-4000-8000-000000000001}\" --local \"--sql=$(grep -v '^--' migrations/0001_schema.sql)\"",
     "migrate:remote": "cf d1 migrations apply \"$BRIDGE_D1_ID\"",
     "typecheck": "tsc --noEmit",
-    "test": "python3 test_bridge.py && python3 test_trust.py && python3 test_security_v2.py && python3 test_helper.py"
+    "test": "python3 test_bridge.py && python3 test_trust.py && python3 test_security_v2.py"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",

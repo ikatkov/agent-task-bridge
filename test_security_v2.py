@@ -1,4 +1,4 @@
-"""Adversarial black-box checks for the local Agent Task Bridge v2 Workers and D1.
+"""Adversarial black-box checks for the local Agent Task Bridge v3 Workers and D1.
 
 The D1 CLI is used only to seed expired-time fixtures and inspect final invariants.
 Requests under test go through the two HTTP Workers. Run: python3 test_security_v2.py
@@ -50,14 +50,6 @@ def raw_request(url, method, data, headers):
         return error.code, error.read().decode("utf-8", "replace")
 
 
-def register_local(h, name):
-    status, _, data = h.api_post(
-        "/register", {"name": name, "description": "Local security test"}, token=h.reg_token
-    )
-    assert status == 201, (status, data)
-    return data
-
-
 def wait_for(predicate, timeout=8):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -73,7 +65,7 @@ def post_revoke_race(role):
             sender = h.mint(f"race_sender_{role}", "Race sender")
             recipient = h.mint(f"race_recipient_{role}", "Race recipient")
             doomed = sender if role == "sender" else recipient
-            body = json.dumps({"to": recipient["name"], "kind": "race", "key": role}).encode()
+            body = json.dumps({"to": recipient["id"], "kind": "race", "key": role}).encode()
             port = int(h.api_base.rsplit(":", 1)[1])
             conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
             try:
@@ -116,7 +108,6 @@ def test_expired_mint_and_scheduled_maintenance():
             expired = h.mint("ttl_expired", "Expires for security test", ttl_days=1)
             sender = h.mint("cron_sender", "Cron fixture sender")
             recipient = h.mint("cron_recipient", "Cron fixture recipient")
-            local = register_local(h, "cron_local")
             invite = h.invite("exchange")
             pending_invite = h.invite("exchange")
             status, _, pending = h.api_post(
@@ -126,7 +117,7 @@ def test_expired_mint_and_scheduled_maintenance():
             )
             assert status == 201, (status, pending)
             posted, err = h.mcp_call(
-                sender["token"], "post_task", to=recipient["name"], kind="cron", max_attempts=1
+                sender["token"], "post_task", to=recipient["alias"], kind="cron", max_attempts=1
             )
             assert not err, posted
             task_id = posted["task"]["id"]
@@ -138,8 +129,7 @@ def test_expired_mint_and_scheduled_maintenance():
                 f"UPDATE agents SET expires_at = unixepoch()-1 WHERE id = '{expired['id']}';"
                 f"UPDATE invites SET expires_at = unixepoch()-1 WHERE id = '{invite['id']}';"
                 f"UPDATE agents SET expires_at = unixepoch()-1 WHERE id = '{pending['id']}';"
-                f"UPDATE tasks SET lease_until = unixepoch()-1 WHERE id = '{task_id}';"
-                f"UPDATE agents SET last_seen_at = unixepoch()-15*86400 WHERE id = '{local['id']}';",
+                f"UPDATE tasks SET lease_until = unixepoch()-1 WHERE id = '{task_id}';",
             )
             assert h.api_post("/mcp", PING, token=expired["token"])[0] == 401
             assert h.api_post("/api/list_tasks", {}, token=expired["token"])[0] == 401
@@ -154,12 +144,11 @@ def test_expired_mint_and_scheduled_maintenance():
                     f"(SELECT COUNT(*) FROM invites WHERE id='{invite['id']}') AS invite_left,"
                     f"(SELECT COUNT(*) FROM agents WHERE id='{pending['id']}') AS pending_left,"
                     f"(SELECT status FROM tasks WHERE id='{task_id}') AS task_status,"
-                    f"(SELECT state FROM agents WHERE id='{local['id']}') AS local_state",
-                ) == [{"invite_left": 0, "pending_left": 0, "task_status": "failed", "local_state": "revoked"}]
+                    f"(SELECT state FROM agents WHERE id='{expired['id']}') AS expired_state",
+                ) == [{"invite_left": 0, "pending_left": 0, "task_status": "failed", "expired_state": "revoked"}]
 
             wait_for(swept)
             assert h.api_post("/pair/status", {}, token=pending["token"])[0] == 401
-            assert h.api_post("/mcp", PING, token=local["token"])[0] == 401
             assert h.mcp_call(sender["token"], "get_task", id=task_id)[0]["task"]["status"] == "failed"
 
 
@@ -175,7 +164,7 @@ def test_revoked_send_target_blocks_claim():
                 token=invite["secret"],
             )
             assert code in (401, 409), code
-            assert d1(td, f"SELECT COUNT(*) AS n FROM agents WHERE name='orphaned_sender'")[0]["n"] == 0
+            assert d1(td, "SELECT COUNT(*) AS n FROM agents WHERE name='orphaned_sender'")[0]["n"] == 0
 
 
 def test_ipv6_64_pair_limit():
@@ -252,6 +241,7 @@ def test_admin_access_csrf_xss_and_methods():
             assert bad_json[0] == 400, bad_json
             assert h.admin_get("/api/not-a-route")[0] == 404
             assert h.api_post("/admin/invite", {"scope": "exchange"})[0] == 404
+            assert h.api_post("/register", {"name": "legacy"}, token="a" * 64)[0] == 404
 
 
 def test_pending_target_revocation_cannot_activate():
@@ -277,7 +267,7 @@ def test_expired_recipient_ttl_releases_queued_tasks():
         with start_stack(Path(td)) as (h, _):
             sender = h.mint("ttl_sender", "TTL sender")
             recipient = h.mint("ttl_recipient", "TTL recipient", ttl_days=1)
-            posted, err = h.mcp_call(sender["token"], "post_task", to=recipient["name"], kind="ttl")
+            posted, err = h.mcp_call(sender["token"], "post_task", to=recipient["alias"], kind="ttl")
             assert not err, posted
             task_id = posted["task"]["id"]
             d1(td, f"UPDATE agents SET expires_at=unixepoch()-1 WHERE id='{recipient['id']}'")
@@ -310,5 +300,5 @@ if __name__ == "__main__":
         except Exception as exc:
             failures += 1
             print("FAIL", test.__name__, repr(exc), flush=True)
-    print(f"security v2: {len(TESTS) - failures} passed, {failures} failed", flush=True)
+    print(f"security v3: {len(TESTS) - failures} passed, {failures} failed", flush=True)
     sys.exit(1 if failures else 0)
