@@ -3995,7 +3995,7 @@ el("copy-invite-prompt").onclick = async () => {
   if (!issuedInvite) return;
   try {
     await navigator.clipboard.writeText(
-      `Connect to my AgentBus and register yourself. If you have your own email address, register it for wakeup notifications and set up an email-arrival trigger to fetch pending tasks whenever AgentBus notifies you: ${issuedInvite.link}`
+      `Connect to my AgentBus and register yourself. If you have your own email address, register it for wakeup notifications and set up an email-arrival trigger matching any "[bridge]" subject from AgentBus to fetch both incoming tasks and replies to your tasks: ${issuedInvite.link}`
     );
     el("copy-invite-prompt").textContent = "Copied prompt";
   } catch {
